@@ -447,6 +447,16 @@ class ClientFilterTest(unittest.TestCase):
         self.assertTrue(bot.client_matches(self._c(), "", "all", 0, "2999-01-01"))
 
 
+class CidrValidationTest(unittest.TestCase):
+    def test_valid(self):
+        for v in ("203.0.113.7", "203.0.113.0/24", "10.0.0.0/8", "1.1.1.1/32"):
+            self.assertTrue(bot.valid_cidr(v), v)
+
+    def test_invalid(self):
+        for v in ("", "не ip", "203.0.113", "256.0.0.1", "10.0.0.0/33", "a.b.c.d", "1.2.3.4/"):
+            self.assertFalse(bot.valid_cidr(v), v)
+
+
 class BlockDetectTest(unittest.TestCase):
     def test_block_suspected_true(self):
         # сервер в сети, пик активных был >=3, сейчас 0, прошло >3 мин после перезапуска

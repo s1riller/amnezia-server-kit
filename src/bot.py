@@ -58,6 +58,7 @@ RU_DNS_COMMENT = "! Российские доменные зоны (дополн
 
 RU_SCRIPT = "/usr/local/sbin/block-ru.sh"
 RU_CACHE = "/var/lib/block-ru/ru_v4.txt"
+RU_ALLOW_FILE = "/var/lib/block-ru/allow.txt"   # пользовательские исключения из блокировки RU
 VPN_NET_SCRIPT = "/usr/local/sbin/vpn-net.sh"
 SYNC_SCRIPT = "/usr/local/sbin/adguard-sync-clients"
 SAFESEARCH_ALL = {"bing": True, "duckduckgo": True, "ecosia": True, "google": True,
@@ -2081,11 +2082,45 @@ def view_ru():
     if dns_on:
         lines.append("\n⚠️ Если пользователи включат раздельное туннелирование (российские сайты без VPN), "
                      "блок доменов нужно выключить: DNS идёт через VPN, и домены .ru не будут открываться.")
+    lines.append("\nИсключения (не блокируются, даже если IP российский): встроены сети Telegram и "
+                 "Meta — чтобы не рвались звонки. Свои сети — кнопкой ниже.")
     kb = [[btn("📲 Файл «российские сайты без VPN»", "rusplit")],
           [btn("🔄 Обновить список IP", "ruupd")],
+          [btn("✅ Исключения (звонки)", "ruallow")],
           [btn("Выключить блок по IP" if ip_on else "Включить блок по IP", "ruipoff" if ip_on else "ruipon")],
           [btn("Выключить блок доменов" if dns_on else "Включить блок доменов", "rudnsoff" if dns_on else "rudnson")],
           BACK]
+    return "\n".join(lines), kb
+
+
+def valid_cidr(v):
+    """IPv4-адрес или сеть (CIDR): '203.0.113.7' или '203.0.113.0/24'."""
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?", (v or "").strip())
+    if not m or any(int(m.group(i)) > 255 for i in (1, 2, 3, 4)):
+        return False
+    return not (m.group(5) and int(m.group(5)) > 32)
+
+
+def ru_allow_entries():
+    try:
+        with open(RU_ALLOW_FILE, encoding="utf-8") as f:
+            return [l.strip() for l in f if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def view_ru_allow():
+    items = ru_allow_entries()
+    lines = ["<b>✅ Исключения из блокировки RU</b>",
+             "Эти IP/сети не блокируются, даже если попадают в российский список.",
+             "Встроены: сети Telegram и Meta (для звонков). Ваши добавления:"]
+    lines += ["• <code>%s</code>" % e(x) for x in items] or ["— пока нет —"]
+    lines.append("\nДобавьте IP или сеть (CIDR), если какой-то звонок/сервис режется блокировкой RU. "
+                 "Найти нужный адрес можно в журнале (при включённом логировании) — спросите меня.")
+    kb = [[btn("➕ Добавить исключение", "ruallowadd")]]
+    if items:
+        kb.append([btn("🗑 Очистить мои исключения", "ruallowclr")])
+    kb += [[btn("⬅️ Блокировка RU", "ru")], BACK]
     return "\n".join(lines), kb
 
 
@@ -2806,6 +2841,21 @@ def handle_callback(cq):
             show(view_adguard())
         elif data == "ru":
             show(view_ru())
+        elif data == "ruallow":
+            show(view_ru_allow())
+        elif data == "ruallowadd":
+            pending[chat] = "ruallow"
+            show(("➕ Отправьте IP или сеть (CIDR), которую НЕ блокировать, например "
+                  "<code>203.0.113.7</code> или <code>203.0.113.0/24</code>. /cancel — отмена",
+                  [[btn("⬅️ Назад", "ruallow")]]))
+        elif data == "ruallowclr":
+            try:
+                os.remove(RU_ALLOW_FILE)
+            except FileNotFoundError:
+                pass
+            run([RU_SCRIPT], timeout=240)
+            send(chat, "✅ Ваши исключения очищены (встроенные Telegram/Meta остаются).")
+            show(view_ru_allow())
         elif data == "rusplit":
             payload, n = split_file()
             send_file(chat, "ip-list.json", payload,
@@ -3076,6 +3126,24 @@ def handle_message(m):
         pending.pop(chat, None)
         set_filter(chat, q=re.sub(r"\s+", " ", text).strip()[:40])
         send(chat, *view_clients(chat))
+        return
+    if pend == "ruallow" and text and not text.startswith("/"):
+        v = text.strip()
+        if not valid_cidr(v):
+            send(chat, "Это не похоже на IP или сеть. Пример: <code>203.0.113.7</code> или "
+                       "<code>203.0.113.0/24</code>. Повторите или /cancel.")
+            return
+        pending.pop(chat, None)
+        existing = set(ru_allow_entries())
+        if v not in existing:
+            os.makedirs(os.path.dirname(RU_ALLOW_FILE), exist_ok=True)
+            with open(RU_ALLOW_FILE, "a", encoding="utf-8") as f:
+                f.write(v + "\n")
+        send(chat, "⏳ Добавляю исключение <code>%s</code> и применяю…" % e(v))
+        rc, _, err = run([RU_SCRIPT], timeout=240)
+        send(chat, "✅ Готово. <code>%s</code> больше не блокируется." % e(v) if rc == 0
+             else "❌ Не удалось применить: %s" % e(err.strip()[:200]))
+        send(chat, *view_ru_allow())
         return
     if pend == "xrsni" and text and not text.startswith("/"):
         sni = re.sub(r"[^A-Za-z0-9.-]", "", text.strip())[:80]
