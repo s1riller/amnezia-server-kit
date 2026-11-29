@@ -549,6 +549,70 @@ class ReissueIpv6Test(FakeAwg):
         self.assertIn("Тест", unowned)   # у свежего клиента нет кабинета (owner)
 
 
+class DiagTest(unittest.TestCase):
+    """Диагностика «почему не работает приложение»: разбор DNS + вердикт по RU/AdGuard."""
+
+    @staticmethod
+    def _dns_response(ips):
+        import struct as _s
+        qname = b"\x03www\x07example\x03com\x00"
+        pkt = _s.pack(">HHHHHH", 0x1234, 0x8180, 1, len(ips), 0, 0) + qname + _s.pack(">HH", 1, 1)
+        for ip in ips:
+            pkt += b"\xc0\x0c" + _s.pack(">HHIH", 1, 1, 60, 4) + bytes(int(o) for o in ip.split("."))
+        return pkt
+
+    def test_dns_parse_with_compression(self):
+        import socket as _sock
+        pkt = self._dns_response(["93.184.216.34", "0.0.0.0"])
+
+        class FakeSock:
+            def settimeout(self, t): pass
+            def sendto(self, d, addr): pass
+            def recvfrom(self, n): return pkt, ("1.1.1.1", 53)
+            def close(self): pass
+
+        orig = _sock.socket
+        _sock.socket = lambda *a, **k: FakeSock()
+        try:
+            ips = bot.dns_a("www.example.com", "1.1.1.1")
+        finally:
+            _sock.socket = orig
+        self.assertEqual(ips, ["93.184.216.34", "0.0.0.0"])
+
+    def _patch(self, **kw):
+        self._saved = {k: getattr(bot, k) for k in kw}
+        for k, v in kw.items():
+            setattr(bot, k, v)
+
+    def tearDown(self):
+        for k, v in getattr(self, "_saved", {}).items():
+            setattr(bot, k, v)
+
+    def test_diagnose_ru_blocked_offers_allow(self):
+        self._patch(dns_a=lambda d, s, timeout=3: ["5.3.1.1"],
+                    ipset_member=lambda setname, ip: setname == "ru_v4",
+                    ru_ipset_count=lambda: 1000)
+        text, kb = bot.diagnose_domain("app.example.ru")
+        self.assertIn("блокировки RU", text)
+        flat = [b for row in kb for b in row]
+        self.assertTrue(any(b["callback_data"] == "diagallow:5.3.1.1" for b in flat))
+
+    def test_diagnose_adguard_block(self):
+        self._patch(dns_a=lambda d, s, timeout=3: ["93.184.216.34"] if s == "1.1.1.1" else ["0.0.0.0"],
+                    ipset_member=lambda setname, ip: False,
+                    ru_ipset_count=lambda: 0)
+        text, kb = bot.diagnose_domain("ads.example.com")
+        self.assertIn("AdGuard блокирует", text)
+
+    def test_diagnose_all_clear(self):
+        self._patch(dns_a=lambda d, s, timeout=3: ["93.184.216.34"],
+                    ipset_member=lambda setname, ip: False,
+                    ru_ipset_count=lambda: 1000)
+        bot.CFG.pop("route_ipv6", None)
+        text, kb = bot.diagnose_domain("www.google.com")
+        self.assertIn("домен доступен", text)
+
+
 class ShareDetectorTest(unittest.TestCase):
     """Пороги из эксперимента в README: 1 устройство — 0 смен / 3 рукопожатия; 2 устройства — от 4 / 10."""
 

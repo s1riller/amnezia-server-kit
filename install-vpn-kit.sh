@@ -2722,6 +2722,145 @@ def view_ru_allow():
 REPORT_LABELS = {"daily": "ежедневно", "weekly": "еженедельно (пн)", "off": "выключен"}
 
 
+# ---------- диагностика «почему не работает приложение» ----------
+def _dns_skip_name(data, off):
+    while off < len(data):
+        l = data[off]
+        if l == 0:
+            return off + 1
+        if (l & 0xC0) == 0xC0:
+            return off + 2
+        off += l + 1
+    return off
+
+
+def _dns_label(p):
+    try:
+        b = p.encode("idna")
+    except Exception:
+        b = p.encode("ascii", "ignore")
+    return bytes([len(b)]) + b
+
+
+def dns_a(domain, server, timeout=3):
+    """A-записи домена от конкретного DNS-сервера (UDP, stdlib). -> список IPv4
+    ('0.0.0.0'/'127.0.0.1' = ответ-заглушка, т.е. AdGuard домен блокирует)."""
+    labels = [p for p in domain.strip().strip(".").split(".") if p]
+    if not labels or any(len(p) > 63 for p in labels):
+        return []
+    qname = b"".join(_dns_label(p) for p in labels) + b"\x00"
+    q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, 53))
+        data, _ = s.recvfrom(2048)
+    except OSError:
+        return []
+    finally:
+        s.close()
+    if len(data) < 12:
+        return []
+    ancount = struct.unpack(">H", data[6:8])[0]
+    off = _dns_skip_name(data, 12) + 4   # пропустить вопрос (qname + qtype + qclass)
+    ips = []
+    for _ in range(ancount):
+        off = _dns_skip_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+        off += 10
+        rdata = data[off:off + rdlen]
+        off += rdlen
+        if rtype == 1 and rdlen == 4:
+            ips.append(".".join(str(b) for b in rdata))
+    return ips
+
+
+def ipset_member(setname, ip):
+    """Входит ли IP в ipset (ru_v4 / ru_allow). ipset test: rc 0 = да, 1 = нет."""
+    rc, _, _ = run(["ipset", "test", setname, ip], timeout=8)
+    return rc == 0
+
+
+def diagnose_domain(domain):
+    domain = domain.strip().lower().rstrip(".")
+    real = dns_a(domain, "1.1.1.1")
+    viaag = dns_a(domain, ADGUARD_IP)
+    lines = ["<b>🔎 Диагностика: %s</b>" % e(domain)]
+    if not real:
+        lines.append("🔴 Домен не разрешается даже через 1.1.1.1 — проверьте написание (это должен быть "
+                     "домен, а не ссылка или IP).")
+        return "\n".join(lines), [[btn("🔁 Другой домен", "diagask")], [btn("⬅️ Назад", "diag")]]
+    lines.append("🌐 Реальные IP: <code>%s</code>" % e(", ".join(real[:4])))
+    ag_blocked = (not viaag) or all(x in ("0.0.0.0", "127.0.0.1") for x in viaag)
+    if ag_blocked:
+        lines.append("⛔️ AdGuard блокирует этот домен — клиентам он не разрешается. Если домен нужен "
+                     "приложению, снимите блок в AdGuard (🛡️ AdGuard → веб-интерфейс).")
+    else:
+        lines.append("🟢 AdGuard домен не блокирует.")
+    blocked = [ip for ip in real if ipset_member("ru_v4", ip) and not ipset_member("ru_allow", ip)]
+    allowed = [ip for ip in real if ipset_member("ru_allow", ip)]
+    kb = []
+    if blocked:
+        lines.append("🚧 Часть IP в списке блокировки RU и не в исключениях: <code>%s</code> — соединения "
+                     "к ним сбрасываются, из-за этого приложение может не работать." % e(", ".join(blocked)))
+        kb.append([btn("➕ Добавить эти IP в исключения RU", "diagallow:%s" % ",".join(blocked))])
+    elif allowed:
+        lines.append("🟢 IP в исключениях RU — блокировка их не трогает.")
+    elif ru_ipset_count():
+        lines.append("🟢 IP не попадают под блокировку RU.")
+    if ipv6_enabled() and not server_ipv6_ok():
+        lines.append("🔴 В туннель заворачивается IPv6, но у сервера его нет — IPv6-приложения (Gemini, "
+                     "Google) зависают. Выключите IPv6 на экране «Сеть».")
+    if not ag_blocked and not blocked:
+        lines.append("\n✅ Со стороны сервера домен доступен. Если приложение всё равно не работает — "
+                     "причина в самом приложении/устройстве (часто IPv6 или QUIC). Проверьте, что IPv6 "
+                     "в туннель не заворачивается («Сеть»), и при проблемах уменьшите MTU.")
+    kb.append([btn("🔁 Другой домен", "diagask"), btn("⬅️ Назад", "diag")])
+    return "\n".join(lines), kb
+
+
+DIAG_HINTS = ("Примеры доменов приложений: Gemini — <code>generativelanguage.googleapis.com</code>; "
+              "Google — <code>www.google.com</code>; YouTube — <code>youtubei.googleapis.com</code>; "
+              "Samsung — <code>samsungapps.com</code>.")
+
+
+def view_diag():
+    eg = server_egress_ok()
+    ag = container_state(ADGUARD_CONTAINER)[0]
+    lines = ["<b>🔎 Диагностика «почему не работает приложение»</b>",
+             "%s Выход сервера в интернет" % ok_icon(eg),
+             "%s AdGuard (DNS)" % ok_icon(ag)]
+    if ipv6_enabled() and not server_ipv6_ok():
+        lines.append("🔴 IPv6 заворачивается в туннель, но у сервера IPv6 нет — приложения, "
+                     "предпочитающие IPv6 (Gemini, Google), зависают. Выключите IPv6 на экране «Сеть».")
+    else:
+        lines.append("🟢 Режим IPv6 без «чёрной дыры»")
+    n = ru_ipset_count()
+    lines.append("🚧 Блокировка RU: %s" % (("%d сетей" % n) if n else "выключена"))
+    lines.append("\nВведите домен приложения — проверю, не блокирует ли его AdGuard и не попадают ли "
+                 "его IP под блокировку RU.\n" + DIAG_HINTS)
+    return "\n".join(lines), [[btn("🔎 Проверить домен", "diagask")], [btn("⬅️ Сеть", "net")], BACK]
+
+
+def do_diag_allow(chat, ips):
+    cidrs = [ip for ip in ips.split(",") if valid_cidr(ip)]
+    if not cidrs:
+        send(chat, "Нет корректных IP для добавления.", [[btn("⬅️ Назад", "diag")]])
+        return
+    existing = set(ru_allow_entries())
+    new = [c for c in cidrs if c not in existing]
+    if new:
+        os.makedirs(os.path.dirname(RU_ALLOW_FILE), exist_ok=True)
+        with open(RU_ALLOW_FILE, "a", encoding="utf-8") as f:
+            f.write("".join(c + "\n" for c in new))
+    send(chat, "⏳ Добавляю в исключения RU (%s) и применяю…" % e(", ".join(cidrs)))
+    rc, _, err = run([RU_SCRIPT], timeout=240)
+    send(chat, "✅ Готово — эти IP больше не блокируются." if rc == 0
+         else "❌ Не удалось применить: %s" % e(err.strip()[:200]), [[btn("⬅️ Назад", "diag")]])
+
+
 def view_net():
     srv6 = server_ipv6_ok()
     on = ipv6_enabled()
@@ -2739,7 +2878,8 @@ def view_net():
                      "только при настроенном сквозном IPv6.")
     lines.append("\n«Перевыпустить» перепишет сохранённые конфиги под текущий режим и разошлёт их "
                  "клиентам с кабинетом; остальных раздайте вручную. Новые конфиги и так выдаются в этом режиме.")
-    kb = [[btn("📤 Перевыпустить конфиги клиентам", "netreiss")],
+    kb = [[btn("🔎 Почему не работает приложение", "diag")],
+          [btn("📤 Перевыпустить конфиги клиентам", "netreiss")],
           [btn("🔸 Выключить IPv6 в туннеле" if on else "🔹 Включить IPv6 в туннеле", "net6tgl")],
           [btn("⬅️ Сервис", "service")]]
     return "\n".join(lines), kb
@@ -3548,6 +3688,14 @@ def handle_callback(cq):
             show(view_net())
         elif data == "netreiss":
             do_reissue_net(chat)
+        elif data == "diag":
+            show(view_diag())
+        elif data == "diagask":
+            pending[chat] = "diag"
+            show(("🔎 Отправьте домен приложения (например, <code>generativelanguage.googleapis.com</code>). "
+                  "/cancel — отмена", [[btn("⬅️ Назад", "diag")]]))
+        elif data.startswith("diagallow:"):
+            do_diag_allow(chat, data.split(":", 1)[1])
         elif data == "obfs":
             show(view_obfs())
         elif data == "obfsrot":
@@ -3787,6 +3935,20 @@ def handle_message(m):
         send(chat, "✅ Готово. <code>%s</code> больше не блокируется." % e(v) if rc == 0
              else "❌ Не удалось применить: %s" % e(err.strip()[:200]))
         send(chat, *view_ru_allow())
+        return
+    if pend == "diag" and text and not text.startswith("/"):
+        d = text.strip().lower().rstrip(".")
+        d = re.sub(r"^[a-z]+://", "", d).split("/")[0].split(":")[0]   # из ссылки — только хост
+        if "." not in d or re.search(r"[^a-z0-9.\-]", d):
+            send(chat, "Похоже, это не домен. Пример: <code>www.google.com</code>. Повторите или /cancel.")
+            return
+        pending.pop(chat, None)
+        send(chat, "⏳ Проверяю <code>%s</code>…" % e(d))
+        try:
+            send(chat, *diagnose_domain(d))
+        except Exception:
+            log("diagnose:", traceback.format_exc())
+            send(chat, "❌ Не удалось проверить домен.", [[btn("⬅️ Назад", "diag")]])
         return
     if pend == "xrsni" and text and not text.startswith("/"):
         sni = re.sub(r"[^A-Za-z0-9.-]", "", text.strip())[:80]
