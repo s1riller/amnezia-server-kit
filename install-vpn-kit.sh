@@ -2634,6 +2634,128 @@ def do_canary_ssh(chat, line):
              [[btn("⬅️ Канарейка", "canary")]])
 
 
+# ====================== несколько серверов (управление по SSH) ======================
+# Фундамент: реестр серверов + собственный SSH-ключ бота + регистрация по одноразовому
+# паролю (пароль НЕ сохраняется) + проверка связи. Выдача конфигов/статистика по
+# удалённым серверам будут добавлены отдельными шагами поверх этого слоя.
+SSH_KEY = os.path.join(DATA_DIR, "ssh_id_ed25519")
+
+
+def ssh_key_ready():
+    """Сгенерировать ключ бота (один раз). -> путь к приватному ключу или None."""
+    if os.path.exists(SSH_KEY):
+        return SSH_KEY
+    if not shutil.which("ssh-keygen"):
+        return None
+    os.makedirs(DATA_DIR, exist_ok=True)
+    rc, _, _ = run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", SSH_KEY, "-C", "vpn-kit-bot"],
+                   timeout=30)
+    return SSH_KEY if rc == 0 and os.path.exists(SSH_KEY) else None
+
+
+def ssh_pubkey():
+    try:
+        with open(SSH_KEY + ".pub", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def servers():
+    return CFG.setdefault("servers", [])
+
+
+def server_by_id(sid):
+    return next((s for s in servers() if s.get("id") == sid), None)
+
+
+def ssh_argv(srv, connect_timeout=12):
+    return ["ssh", "-i", SSH_KEY, "-p", str(srv.get("port", 22)),
+            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=%d" % connect_timeout,
+            "%s@%s" % (srv.get("user", "root"), srv["host"])]
+
+
+def ssh_run(srv, remote_cmd, timeout=30):
+    """Выполнить команду на удалённом сервере по ключу. -> (rc, out, err)."""
+    return run(ssh_argv(srv) + [remote_cmd], timeout=timeout)
+
+
+def parse_ssh_line(line):
+    """'root@IP[:порт] пароль [метка]' -> (user, host, port, password, label) или None."""
+    parts = line.split()
+    if len(parts) < 2 or "@" not in parts[0]:
+        return None
+    dest, password = parts[0], parts[1]
+    label = re.sub(r"[^\w .-]", "", " ".join(parts[2:]))[:30]
+    user, _, hp = dest.partition("@")
+    host, _, port = hp.partition(":")
+    if not user or not host:
+        return None
+    return user, host, (int(port) if port.isdigit() else 22), password, label
+
+
+def server_probe(srv):
+    """Проверить вход по ключу и окружение удалённого сервера. -> (ok, инфо)."""
+    rc, out, _ = ssh_run(srv, "docker ps --format '{{.Names}}' 2>/dev/null; echo '---'; uname -sr", timeout=25)
+    if rc != 0:
+        return False, "нет входа по ключу (код %d)" % rc
+    names = out.split("---")[0].split()
+    awg = AWG_CONTAINER in names
+    return True, "docker: %s; AmneziaWG: %s" % (
+        ("контейнеров %d" % len(names)) if names else "нет контейнеров",
+        "найден" if awg else "НЕ найден")
+
+
+def server_register(name, host, port, user, password):
+    """Поставить публичный ключ бота на сервер одноразовым паролем и проверить вход по ключу.
+    Пароль НЕ сохраняется. -> (ok, сообщение)."""
+    if not (shutil.which("ssh") and shutil.which("sshpass")):
+        return False, "на сервере бота нет ssh/sshpass — обновите набор и повторите"
+    if not ssh_key_ready():
+        return False, "не удалось создать SSH-ключ бота"
+    pub = ssh_pubkey()
+    if not pub:
+        return False, "нет публичного ключа бота"
+    srv = {"id": "s%d" % int(time.time()), "name": name or host, "host": host,
+           "port": int(port), "user": user}
+    install = ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && "
+               "grep -qxF '%s' ~/.ssh/authorized_keys || echo '%s' >> ~/.ssh/authorized_keys; "
+               "chmod 600 ~/.ssh/authorized_keys" % (pub, pub))
+    env = dict(os.environ, SSHPASS=password)
+    rc, _, err = run(["sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=accept-new",
+                      "-o", "ConnectTimeout=20", "-p", str(port), "%s@%s" % (user, host), install],
+                     env=env, timeout=60)
+    if rc != 0:
+        hint = "проверьте логин/пароль/хост/порт" if rc in (5, 255) else "см. код"
+        return False, "не удалось установить ключ (код %d, %s)" % (rc, hint)
+    ok, info = server_probe(srv)
+    if not ok:
+        return False, "ключ установлен, но проверка не прошла: " + info
+    servers().append(srv)
+    save_cfg()
+    return True, info
+
+
+def view_servers():
+    lines = ["<b>🖥 Серверы</b>",
+             "Управление несколькими VPN-серверами из одного бота по SSH.", "",
+             "🏠 <b>Этот сервер</b> — где работает бот (локальный)."]
+    for s in servers():
+        lines.append("• <b>%s</b> — <code>%s@%s:%d</code>" % (
+            e(s["name"]), e(s.get("user", "root")), e(s["host"]), s.get("port", 22)))
+    if not servers():
+        lines.append("\nУдалённые серверы ещё не добавлены.")
+    lines.append("\n⚠️ Сейчас доступны добавление сервера и проверка связи. Выдача конфигов и "
+                 "статистика по удалённым серверам появятся в следующих шагах.")
+    kb = [[btn("➕ Добавить сервер", "srvadd")]]
+    for s in servers():
+        kb.append([btn("🔌 %s — проверить" % s["name"], "srvtest:%s" % s["id"]),
+                   btn("🗑", "srvdel:%s" % s["id"])])
+    kb.append([btn("⬅️ Сервис", "service")])
+    return "\n".join(lines), kb
+
+
 client_filter = {}   # chat -> (поисковый запрос, режим)
 CLIENT_MODES = ["all", "online", "off", "soon"]
 MODE_LABEL = {"all": "все", "online": "онлайн", "off": "отключённые", "soon": "истекает ≤3д"}
@@ -3139,7 +3261,7 @@ def view_service():
           [btn("🗓 Автобэкап: %s" % AB_LABELS[ab], "abtgl")],
           [btn("🩺 Канарейка", "canary"), btn("🕵️ Маскировка", "obfs")],
           [btn("🧅 XRay (запасной протокол)", "xray")],
-          [btn("🌐 Сеть (связность, IPv6)", "net")],
+          [btn("🌐 Сеть (связность, IPv6)", "net"), btn("🖥 Серверы", "servers")],
           [btn("⬆️ Обновить набор" if nv else "⬆️ Проверить обновления", "update")],
           [btn("📈 Отчёт: %s" % REPORT_LABELS[mode], "reptgl")],
           [btn("🔄 Перезапустить VPN", "ask:rvpn")],
@@ -4003,6 +4125,27 @@ def handle_callback(cq):
             show(view_bpass())
         elif data == "canary":
             show(view_canary())
+        elif data == "servers":
+            show(view_servers())
+        elif data == "srvadd":
+            pending[chat] = "srvadd"
+            show(("➕ <b>Добавить сервер</b>\n\nПришлите строку: <code>root@IP[:порт] пароль [имя]</code>\n"
+                  "Бот установит на сервер свой SSH-ключ по этому паролю (пароль не сохраняется) и "
+                  "проверит связь. На сервере уже должен стоять этот набор (AmneziaWG).\n/cancel — отмена",
+                  [[btn("⬅️ Серверы", "servers")]]))
+        elif data.startswith("srvtest:"):
+            s = server_by_id(data[8:])
+            if not s:
+                show(view_servers())
+            else:
+                wait("Проверяю связь с «%s»…" % s["name"])
+                ok, info = server_probe(s)
+                show(("%s <b>%s</b>: %s" % (ok_icon(ok), e(s["name"]), e(info)),
+                      [[btn("⬅️ Серверы", "servers")]]))
+        elif data.startswith("srvdel:"):
+            CFG["servers"] = [s for s in servers() if s.get("id") != data[7:]]
+            save_cfg()
+            show(view_servers())
         elif data == "net":
             show(view_net())
         elif data == "net6tgl":
@@ -4264,6 +4407,23 @@ def handle_message(m):
         send(chat, "✅ Готово. <code>%s</code> больше не блокируется." % e(v) if rc == 0
              else "❌ Не удалось применить: %s" % e(err.strip()[:200]))
         send(chat, *view_ru_allow())
+        return
+    if pend == "srvadd" and text and not text.startswith("/"):
+        parsed = parse_ssh_line(text.strip())
+        if not parsed:
+            send(chat, "Формат: <code>root@IP[:порт] пароль [имя]</code>. Повторите или /cancel.")
+            return
+        pending.pop(chat, None)
+        user, host, port, password, label = parsed
+        send(chat, "⏳ Устанавливаю ключ на <code>%s</code> и проверяю связь…" % e(host))
+        try:
+            ok, info = server_register(label, host, port, user, password)
+        except Exception:
+            log("server_register:", traceback.format_exc())
+            ok, info = False, "внутренняя ошибка"
+        send(chat, ("✅ Сервер «%s» добавлен. %s" % (e(label or host), e(info))) if ok
+             else "❌ Не удалось добавить сервер: %s" % e(info))
+        send(chat, *view_servers())
         return
     if pend == "diag" and text and not text.startswith("/"):
         d = text.strip().lower().rstrip(".")

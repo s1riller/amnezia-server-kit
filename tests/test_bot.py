@@ -736,6 +736,40 @@ class LoadGraphTest(unittest.TestCase):
         self.assertIn("собирается", text)
 
 
+class MultiServerTest(unittest.TestCase):
+    def tearDown(self):
+        bot.CFG.pop("servers", None)
+
+    def test_parse_ssh_line(self):
+        self.assertEqual(bot.parse_ssh_line("root@1.2.3.4 pass Berlin"),
+                         ("root", "1.2.3.4", 22, "pass", "Berlin"))
+        self.assertEqual(bot.parse_ssh_line("user@host:2222 secret"),
+                         ("user", "host", 2222, "secret", ""))
+        self.assertIsNone(bot.parse_ssh_line("badinput"))
+        self.assertIsNone(bot.parse_ssh_line("noatsign pass"))
+
+    def test_ssh_argv(self):
+        argv = bot.ssh_argv({"host": "1.2.3.4", "user": "root", "port": 2222})
+        self.assertIn("root@1.2.3.4", argv)
+        self.assertIn("2222", argv)
+        self.assertIn("BatchMode=yes", argv)
+
+    def test_registry(self):
+        bot.servers().append({"id": "s1", "name": "N", "host": "h", "port": 22, "user": "root"})
+        self.assertIsNotNone(bot.server_by_id("s1"))
+        self.assertIsNone(bot.server_by_id("nope"))
+
+    def test_server_probe_mocked(self):
+        orig = bot.ssh_run
+        bot.ssh_run = lambda srv, cmd, timeout=30: (0, "amnezia-awg2\nadguardhome\n---\nLinux 6.1\n", "")
+        try:
+            ok, info = bot.server_probe({"host": "h", "user": "root", "port": 22})
+        finally:
+            bot.ssh_run = orig
+        self.assertTrue(ok)
+        self.assertIn("найден", info)
+
+
 class OnboardingTest(unittest.TestCase):
     def test_links_official(self):
         t = bot.onboarding_text()
