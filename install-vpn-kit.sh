@@ -1588,6 +1588,19 @@ def do_backup(chat):
         send(chat, "Пароль для восстановления — тот же, что был показан при первом бэкапе.")
 
 
+def auto_backup():
+    """Плановый бэкап всем админам (вызывается из monitor по расписанию)."""
+    fname, data, pw, new = make_backup()
+    cap = ("💾 Плановый зашифрованный бэкап.\nВосстановление: "
+           "<code>bash install-vpn-kit.sh --restore %s</code>") % fname
+    for a in ADMINS:
+        send_file(a, fname, data, cap, "application/octet-stream")
+    if new:
+        for a in ADMINS:
+            send(a, "🔑 <b>Пароль для восстановления</b> (сохраните — показывается один раз):\n"
+                    "<code>%s</code>" % e(pw))
+
+
 def ver_tuple(s):
     return tuple(int(x) for x in re.findall(r"\d+", s or "0"))
 
@@ -3032,20 +3045,26 @@ def do_mtu_set(chat, val):
     _reissue_report(chat, *reissue_mtu())
 
 
+AB_LABELS = {"off": "выключен", "daily": "ежедневно", "weekly": "еженедельно (пн)"}
+
+
 def view_service():
     mode = CFG.get("report", "daily")
+    ab = CFG.get("autobackup", "off")
     ver = kit_option("KIT_VERSION", "?")
     nv = CFG.get("update_available")
     text = ("<b>⚙️ Сервис</b>\n\n"
             "Версия набора: <b>%s</b>%s\n"
             "Имя сервера (для AmneziaVPN): <b>%s</b>\n"
-            "Ежедневный отчёт: <b>%s</b>\n\n"
+            "Ежедневный отчёт: <b>%s</b>\n"
+            "Автобэкап: <b>%s</b>\n\n"
             "• Перезапуск VPN — клиенты переподключатся автоматически (~10 сек).\n"
             "• Перезагрузка сервера — VPN недоступен ~1 мин." % (
                 e(str(ver)), ("\n⬆️ Доступна версия <b>%s</b>" % e(str(nv)) if nv else ""),
-                e(srv_name()), REPORT_LABELS[mode]))
+                e(srv_name()), REPORT_LABELS[mode], AB_LABELS[ab]))
     kb = [[btn("✏️ Имя сервера", "srvname")],
           [btn("💾 Бэкап в Telegram", "backup"), btn("🔑 Пароль бэкапа", "bpass")],
+          [btn("🗓 Автобэкап: %s" % AB_LABELS[ab], "abtgl")],
           [btn("🩺 Канарейка", "canary"), btn("🕵️ Маскировка", "obfs")],
           [btn("🧅 XRay (запасной протокол)", "xray")],
           [btn("🌐 Сеть (связность, IPv6)", "net")],
@@ -3892,6 +3911,12 @@ def handle_callback(cq):
             CFG["report"] = order[(order.index(cur) + 1) % 3]
             save_cfg()
             show(view_service())
+        elif data == "abtgl":
+            order = ["off", "daily", "weekly"]
+            cur = CFG.get("autobackup", "off")
+            CFG["autobackup"] = order[(order.index(cur) + 1) % 3]
+            save_cfg()
+            show(view_service())
         elif data == "srvname":
             pending[chat] = "srvname"
             show(("✏️ <b>Имя сервера</b>\n\nЭто название пользователи увидят в приложении AmneziaVPN "
@@ -4369,6 +4394,14 @@ def monitor():
                         notify_admins(build_report())
                     except Exception:
                         log("report:", traceback.format_exc())
+                ab = CFG.get("autobackup", "off")
+                if ab != "off" and (ab == "daily" or now.tm_wday == 0):
+                    try:
+                        auto_backup()
+                    except Exception:
+                        log("autobackup:", traceback.format_exc())
+                        notify_admins("⚠️ Плановый бэкап не удался — сделайте вручную "
+                                      "(⚙️ Сервис → «Бэкап в Telegram»).")
                 prev_nv = CFG.get("update_available")
                 nv = check_update()
                 if nv and nv != prev_nv:

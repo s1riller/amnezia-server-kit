@@ -326,6 +326,25 @@ class PaymentsTest(FakeAwg):
         self.assertTrue(bot.cdata("AAAA")["sub"]["canceled"])
 
 
+class AutoBackupTest(FakeAwg):
+    def setUp(self):
+        super().setUp()
+        self._files, self._msgs = [], []
+        self.patch("send_file", lambda chat, fname, data, caption=None, ctype=None: self._files.append(chat))
+        self.patch("send", lambda chat, text, kb=None: self._msgs.append(text))
+        self.patch("make_backup", lambda: ("bk.enc", b"x", "PW123", True))
+
+    def test_sends_to_all_admins_with_new_pw(self):
+        bot.auto_backup()
+        self.assertEqual(sorted(self._files), sorted(bot.ADMINS))
+        self.assertTrue(any("PW123" in m for m in self._msgs))
+
+    def test_no_pw_when_not_new(self):
+        self.patch("make_backup", lambda: ("bk.enc", b"x", "PW123", False))
+        bot.auto_backup()
+        self.assertFalse(any("PW123" in m for m in self._msgs))
+
+
 class XrayTest(FakeAwg):
     def test_vless_url(self):
         bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PUBKEY", "sid": "abcd1234",
