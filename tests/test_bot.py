@@ -720,6 +720,22 @@ class DiagTest(unittest.TestCase):
         self.assertIn("домен доступен", text)
 
 
+class LoadGraphTest(unittest.TestCase):
+    def test_sparkline_empty(self):
+        self.assertEqual(bot.sparkline([]), "—")
+
+    def test_sparkline_bounds_and_len(self):
+        s = bot.sparkline([0, 50, 100], 0, 100)
+        self.assertEqual((s[0], s[-1]), ("▁", "█"))
+        self.assertEqual(len(bot.sparkline([1, 2, 3, 4, 5])), 5)
+
+    def test_view_load_empty_state(self):
+        for d in bot._hist.values():
+            d.clear()
+        text, _ = bot.view_load()
+        self.assertIn("собирается", text)
+
+
 class OnboardingTest(unittest.TestCase):
     def test_links_official(self):
         t = bot.onboarding_text()

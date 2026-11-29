@@ -1742,6 +1742,60 @@ def meminfo():
     return m["MemTotal"], m["MemAvailable"]
 
 
+# ---------- история нагрузки и текстовые графики ----------
+HIST_LEN = 60          # точек истории (monitor тикает раз в минуту → ~1 час)
+_hist = {"cpu": collections.deque(maxlen=HIST_LEN),   # % CPU
+         "mem": collections.deque(maxlen=HIST_LEN),   # % занятой RAM
+         "net": collections.deque(maxlen=HIST_LEN)}   # байт/с на WAN (rx+tx)
+_net_prev = None       # (всего_байт, ts) для расчёта скорости
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def net_total_bytes():
+    """Суммарно rx+tx байт на WAN-интерфейсе из /proc/net/dev (0, если не найден)."""
+    iface = wan_iface()
+    if not iface:
+        return 0
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f:
+                if ":" in line and line.split(":", 1)[0].strip() == iface:
+                    v = line.split(":", 1)[1].split()
+                    return int(v[0]) + int(v[8])   # rx bytes + tx bytes
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def record_load():
+    """Снять точку истории нагрузки (CPU%, RAM%, скорость WAN). Вызывается из monitor раз в минуту."""
+    global _net_prev
+    try:
+        _hist["cpu"].append(cpu_percent())
+        total, avail = meminfo()
+        _hist["mem"].append(100.0 * (total - avail) / total if total else 0.0)
+        now, nb = time.time(), net_total_bytes()
+        if _net_prev and now > _net_prev[1] and nb >= _net_prev[0]:
+            _hist["net"].append((nb - _net_prev[0]) / (now - _net_prev[1]))
+        _net_prev = (nb, now)
+    except Exception:
+        log("record_load:", traceback.format_exc())
+
+
+def sparkline(values, lo=0.0, hi=None):
+    """Строка из блочных символов по значениям. hi=None → масштаб по максимуму ряда."""
+    vals = list(values)
+    if not vals:
+        return "—"
+    top = hi if hi is not None else max(vals)
+    rng = (top - lo) or 1.0
+    out = []
+    for v in vals:
+        idx = int(round((min(max(v, lo), top) - lo) / rng * (len(SPARK) - 1)))
+        out.append(SPARK[max(0, min(len(SPARK) - 1, idx))])
+    return "".join(out)
+
+
 def wan_iface():
     _, out, _ = run(["ip", "-4", "route", "show", "default"])
     m = re.search(r"\bdev (\S+)", out)
@@ -2031,7 +2085,25 @@ def view_status():
         lines.append("🚫 fail2ban: заблокировано IP — %d" % b)
     if os.path.exists("/var/run/reboot-required"):
         lines.append("\n⚠️ После обновлений нужна перезагрузка — выполнится автоматически в 04:00")
-    return "\n".join(lines), [[btn("🩺 Проверка доступности", "vpncheck"), btn("🔄 Обновить", "status")], BACK]
+    return "\n".join(lines), [[btn("📈 Нагрузка", "load"), btn("🩺 Проверка доступности", "vpncheck")],
+                              [btn("🔄 Обновить", "status")], BACK]
+
+
+def view_load():
+    cpu, mem, net = _hist["cpu"], _hist["mem"], _hist["net"]
+    if not cpu:
+        return ("<b>📈 Нагрузка</b>\n\nИстория ещё собирается (точка раз в минуту). "
+                "Загляните через несколько минут.", [[btn("🔄 Обновить", "load")], [btn("⬅️ Статус", "status")]])
+    peak_net = max(net) if net else 0.0
+    lines = ["<b>📈 Нагрузка</b> (точка в минуту, последние %d мин)" % len(cpu),
+             "",
+             "🧠 CPU %3.0f%%  <code>%s</code>" % (cpu[-1], sparkline(cpu, 0, 100)),
+             "💾 RAM %3.0f%%  <code>%s</code>" % (mem[-1], sparkline(mem, 0, 100))]
+    if net:
+        lines.append("🌐 Сеть %s/с  <code>%s</code>" % (hb(net[-1]), sparkline(net)))
+        lines.append("   пик за период: %s/с" % hb(peak_net))
+    lines.append("\nПики: CPU %.0f%%, RAM %.0f%%." % (max(cpu), max(mem)))
+    return "\n".join(lines), [[btn("🔄 Обновить", "load")], [btn("⬅️ Статус", "status")]]
 
 
 def view_vpncheck():
@@ -3620,6 +3692,8 @@ def handle_callback(cq):
             show(view_menu())
         elif data == "status":
             show(view_status())
+        elif data == "load":
+            show(view_load())
         elif data == "vpncheck":
             wait("Проверяю доступность…")
             show(view_vpncheck())
@@ -4288,7 +4362,8 @@ def monitor():
             dur(uptime), ok_icon(container_state(AWG_CONTAINER)[0]),
             ok_icon(container_state(ADGUARD_CONTAINER)[0])))
     cont = {}
-    flags = {"disk": False, "mem": False, "reboot": False}
+    flags = {"disk": False, "mem": False, "reboot": False, "cpu": False}
+    cpu_hi = 0    # сколько минут подряд CPU выше порога
     seen = None   # pub -> был ли когда-либо handshake
     last_report = today_str()   # при старте не слать отчёт за «сегодня»
     active_hist = collections.deque()     # (ts, число активных клиентов)
@@ -4326,6 +4401,15 @@ def monitor():
                 flags["mem"] = True
             elif avail > total * 0.15:
                 flags["mem"] = False
+
+            record_load()
+            cpu_now = _hist["cpu"][-1] if _hist["cpu"] else 0.0
+            cpu_hi = cpu_hi + 1 if cpu_now > 90 else 0   # устойчиво высокий CPU, не разовый всплеск
+            if cpu_hi >= 3 and not flags["cpu"]:
+                alerts.append("🧠 Высокая загрузка CPU: %.0f%% уже ~%d мин." % (cpu_now, cpu_hi))
+                flags["cpu"] = True
+            elif cpu_now < 70:
+                flags["cpu"] = False
 
             rr = os.path.exists("/var/run/reboot-required")
             if rr and not flags["reboot"]:
