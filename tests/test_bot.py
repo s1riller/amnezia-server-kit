@@ -549,6 +549,52 @@ class ReissueIpv6Test(FakeAwg):
         self.assertIn("Тест", unowned)   # у свежего клиента нет кабинета (owner)
 
 
+class MtuTest(unittest.TestCase):
+    def tearDown(self):
+        bot.CFG.pop("client_mtu", None)
+
+    def test_client_mtu_default_and_override(self):
+        bot.CFG.pop("client_mtu", None)
+        self.assertEqual(bot.client_mtu(), bot.CLIENT_MTU)
+        bot.CFG["client_mtu"] = "1320"
+        self.assertEqual(bot.client_mtu(), "1320")
+
+    def test_recommend_mtu_overhead(self):
+        orig = bot.measure_path_mtu
+        bot.measure_path_mtu = lambda t: {"1.1.1.1": 1500, "8.8.8.8": 1492}[t]
+        try:
+            path, mtu = bot.recommend_mtu()
+        finally:
+            bot.measure_path_mtu = orig
+        self.assertEqual(path, 1492)
+        self.assertEqual(mtu, 1492 - bot.WG_OVERHEAD)
+
+    def test_recommend_mtu_clamped_low(self):
+        orig = bot.measure_path_mtu
+        bot.measure_path_mtu = lambda t: 1320
+        try:
+            _, mtu = bot.recommend_mtu()
+        finally:
+            bot.measure_path_mtu = orig
+        self.assertEqual(mtu, bot.MTU_MIN)
+
+    def test_measure_path_mtu_binsearch(self):
+        orig = bot._ping_df
+        bot._ping_df = lambda target, payload: payload <= 1400 - 28
+        try:
+            self.assertEqual(bot.measure_path_mtu("1.1.1.1"), 1400)
+        finally:
+            bot._ping_df = orig
+
+    def test_measure_path_mtu_unreachable(self):
+        orig = bot._ping_df
+        bot._ping_df = lambda target, payload: False
+        try:
+            self.assertEqual(bot.measure_path_mtu("1.1.1.1"), 0)
+        finally:
+            bot._ping_df = orig
+
+
 class DiagTest(unittest.TestCase):
     """Диагностика «почему не работает приложение»: разбор DNS + вердикт по RU/AdGuard."""
 

@@ -1162,12 +1162,17 @@ def client_allowed_ips():
     return "0.0.0.0/0, ::/0" if ipv6_enabled() else "0.0.0.0/0"
 
 
+def client_mtu():
+    """MTU для клиентских конфигов: подобранный (CFG['client_mtu']) или значение по умолчанию."""
+    return str(CFG.get("client_mtu") or CLIENT_MTU)
+
+
 def build_client_conf(priv, ip, iface_items, spub, psk):
     iface = dict(iface_items)
     skip = {"PrivateKey", "Address", "ListenPort", "MTU", "DNS", "PreUp", "PostUp", "PreDown",
             "PostDown", "SaveConfig", "Table", "FwMark"}
     lines = ["[Interface]", "PrivateKey = " + priv, "Address = %s/32" % ip,
-             "DNS = " + CLIENT_DNS, "MTU = " + CLIENT_MTU]
+             "DNS = " + CLIENT_DNS, "MTU = " + client_mtu()]
     lines += ["%s = %s" % (k, v) for k, v in iface_items if k not in skip]
     lines += ["", "[Peer]", "PublicKey = " + spub, "PresharedKey = " + psk,
               "AllowedIPs = " + client_allowed_ips(),
@@ -1219,7 +1224,7 @@ def build_vpn_uri(conf_text, name):
         "client_priv_key": iface.get("PrivateKey", ""),
         "config": conf_text,
         "hostName": host,
-        "mtu": iface.get("MTU", CLIENT_MTU),
+        "mtu": iface.get("MTU", client_mtu()),
         "persistent_keep_alive": peer.get("PersistentKeepalive", "25"),
         "port": int(port) if port.isdigit() else port,
         "psk_key": peer.get("PresharedKey", ""),
@@ -2198,10 +2203,9 @@ def reissue_after_rotation(newvals):
     return reissued, unowned, appmade
 
 
-def reissue_allowed_ips():
-    """Переписать строку AllowedIPs в сохранённых конфигах клиентов под текущий режим IPv6
-    и разослать владельцам кабинета. -> (отправлено, без_кабинета, из_приложения)."""
-    want = client_allowed_ips()
+def _reissue_configs(transform):
+    """Перезаписать сохранённые конфиги клиентов (transform(text)->text) и разослать владельцам
+    кабинета тем, у кого конфиг изменился. -> (отправлено, без_кабинета, из_приложения)."""
     reissued, unowned, appmade = [], [], 0
     for c in get_clients():
         pub = c["pub"]
@@ -2213,9 +2217,9 @@ def reissue_allowed_ips():
                 text = f.read()
         except OSError:
             continue
-        new = _set_conf_param(text, "AllowedIPs", want)
+        new = transform(text)
         if new == text:
-            continue   # уже в нужном режиме — не трогаем и не спамим
+            continue   # уже в нужном виде — не трогаем и не спамим
         save_client_conf(pub, new)
         owner = cdata(pub).get("owner")
         if owner:
@@ -2225,6 +2229,16 @@ def reissue_allowed_ips():
         else:
             unowned.append(c["name"])
     return reissued, unowned, appmade
+
+
+def reissue_allowed_ips():
+    """Переписать AllowedIPs под текущий режим IPv6 и разослать владельцам кабинета."""
+    return _reissue_configs(lambda t: _set_conf_param(t, "AllowedIPs", client_allowed_ips()))
+
+
+def reissue_mtu():
+    """Переписать MTU под текущее значение client_mtu() и разослать владельцам кабинета."""
+    return _reissue_configs(lambda t: _set_conf_param(t, "MTU", client_mtu()))
 
 
 def do_rotate_obfs(chat):
@@ -2876,20 +2890,20 @@ def view_net():
         lines.append("\n⚠️ IPv6 заворачивается в туннель. Если на сервере нет рабочего IPv6 или клиентам "
                      "не выдаётся IPv6-адрес, часть приложений (Gemini, Google) будет зависать. Включайте "
                      "только при настроенном сквозном IPv6.")
+    lines.append("MTU клиентов: <b>%s</b>" % client_mtu())
     lines.append("\n«Перевыпустить» перепишет сохранённые конфиги под текущий режим и разошлёт их "
                  "клиентам с кабинетом; остальных раздайте вручную. Новые конфиги и так выдаются в этом режиме.")
     kb = [[btn("🔎 Почему не работает приложение", "diag")],
+          [btn("📏 Подобрать MTU", "mtuprobe")],
           [btn("📤 Перевыпустить конфиги клиентам", "netreiss")],
           [btn("🔸 Выключить IPv6 в туннеле" if on else "🔹 Включить IPv6 в туннеле", "net6tgl")],
           [btn("⬅️ Сервис", "service")]]
     return "\n".join(lines), kb
 
 
-def do_reissue_net(chat):
-    send(chat, "⏳ Перевыпускаю конфиги под текущий режим сети…")
-    reissued, unowned, appmade = reissue_allowed_ips()
+def _reissue_report(chat, reissued, unowned, appmade):
     if not reissued and not unowned:
-        send(chat, "✅ Все конфиги с кабинетом уже в нужном режиме — менять нечего." + (
+        send(chat, "✅ Все конфиги с кабинетом уже в нужном виде — менять нечего." + (
             "\nСозданных в приложении Amnezia: %d — их переимпортируйте вручную." % appmade if appmade else ""),
              [[btn("⬅️ Сеть", "net")]])
         return
@@ -2899,6 +2913,76 @@ def do_reissue_net(chat):
     if appmade:
         txt.append("Созданы в приложении Amnezia — переимпортируйте: %d" % appmade)
     send(chat, "\n".join(txt), [[btn("⬅️ Сеть", "net")]])
+
+
+def do_reissue_net(chat):
+    send(chat, "⏳ Перевыпускаю конфиги под текущий режим сети…")
+    _reissue_report(chat, *reissue_allowed_ips())
+
+
+# ---------- автоподбор MTU (DF-пинг сервер→интернет) ----------
+WG_OVERHEAD = 80          # запас под инкапсуляцию AmneziaWG/WireGuard (IPv4 UDP ~60 + запас)
+MTU_MIN, MTU_MAX = 1280, 1420
+
+
+def _ping_df(target, payload):
+    """Пройдёт ли пакет payload байт до target без фрагментации (бит DF). rc 0 = да."""
+    rc, _, _ = run(["ping", "-4", "-n", "-c", "1", "-W", "1", "-M", "do", "-s", str(payload), target],
+                   timeout=6)
+    return rc == 0
+
+
+def measure_path_mtu(target):
+    """Максимальный MTU пути до target бинпоиском по размеру DF-пакета. -> байты или 0 (недоступно)."""
+    if not _ping_df(target, MTU_MIN - 28):        # базовая проверка связи и прохождения ICMP
+        return 0
+    if _ping_df(target, 1500 - 28):
+        return 1500
+    lo, hi = MTU_MIN - 28, 1500 - 28              # payload = MTU - 28 (IP 20 + ICMP 8)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _ping_df(target, mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo + 28
+
+
+def recommend_mtu():
+    """-> (путь, рекомендуемый MTU туннеля). (0, 0), если измерить не удалось."""
+    paths = [m for m in (measure_path_mtu("1.1.1.1"), measure_path_mtu("8.8.8.8")) if m]
+    if not paths:
+        return 0, 0
+    path = min(paths)
+    return path, max(MTU_MIN, min(MTU_MAX, path - WG_OVERHEAD))
+
+
+def do_mtu_probe(chat):
+    send(chat, "⏳ Измеряю путь сервер→интернет (DF-пинг, несколько секунд)…")
+    path, mtu = recommend_mtu()
+    manual = [[btn("1280", "mtuset:1280"), btn("1376", "mtuset:1376"), btn("1420", "mtuset:1420")],
+              [btn("⬅️ Сеть", "net")]]
+    if not path:
+        send(chat, "❌ Не удалось измерить (у хостера может быть закрыт ICMP). Задайте MTU вручную:", manual)
+        return
+    txt = ("📏 Путь сервер→интернет: <b>%d</b>\nРекомендуемый MTU туннеля: <b>%d</b>\nСейчас: <b>%s</b>\n\n"
+           "Меньший MTU надёжнее, но чуть медленнее. Если у кого-то рвётся на мобильной сети — 1280."
+           % (path, mtu, client_mtu()))
+    kb = [[btn("✅ Применить %d" % mtu, "mtuset:%d" % mtu)],
+          [btn("1280", "mtuset:1280"), btn("1420", "mtuset:1420")],
+          [btn("⬅️ Сеть", "net")]]
+    send(chat, txt, kb)
+
+
+def do_mtu_set(chat, val):
+    try:
+        v = str(max(MTU_MIN, min(1500, int(val))))
+    except ValueError:
+        return
+    CFG["client_mtu"] = v
+    save_cfg()
+    send(chat, "⏳ Ставлю MTU=%s и перевыпускаю конфиги…" % v)
+    _reissue_report(chat, *reissue_mtu())
 
 
 def view_service():
@@ -3688,6 +3772,10 @@ def handle_callback(cq):
             show(view_net())
         elif data == "netreiss":
             do_reissue_net(chat)
+        elif data == "mtuprobe":
+            do_mtu_probe(chat)
+        elif data.startswith("mtuset:"):
+            do_mtu_set(chat, data.split(":", 1)[1])
         elif data == "diag":
             show(view_diag())
         elif data == "diagask":
