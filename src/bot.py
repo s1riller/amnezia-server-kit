@@ -2663,13 +2663,38 @@ def view_cabinet(uid):
         lines.append("Трафик за месяц: %s из %d ГБ (осталось %s)" % (hb(used), lim, hb(max(0, lim * GB - used))))
     else:
         lines.append("Трафик за месяц: %s" % hb(used))
+    sub = cd.get("sub")
+    if sub and not sub.get("canceled"):
+        until = time.strftime("%Y-%m-%d", time.localtime(sub["until"])) if sub.get("until") else "?"
+        lines.append("🔁 Подписка активна, следующее списание ~%s" % until)
+    elif sub and sub.get("canceled"):
+        lines.append("🔁 Подписка отменена — автосписаний больше не будет.")
     kb = []
     if c["has_conf"]:
         kb.append([btn("📄 Моя конфигурация + QR", "myconf")])
     if tariffs_enabled():
         kb.append([btn("💳 Купить / продлить", "buy")])
+    if sub and not sub.get("canceled"):
+        kb.append([btn("✖️ Отменить подписку", "subask")])
     kb.append([btn("❓ Как подключить", "howto"), btn("🔄 Обновить", "my")])
     return "\n".join(lines), kb
+
+
+def cancel_subscription(uid):
+    """Отменить Stars-подписку пользователя. Доступ сохраняется до конца оплаченного периода."""
+    c = client_owned_by(uid)
+    sub = cdata(c["pub"]).get("sub") if c else None
+    if not sub or sub.get("canceled"):
+        return "Активной подписки нет."
+    r = tg("editUserStarSubscription", {"user_id": uid,
+            "telegram_payment_charge_id": sub.get("charge_id"), "is_canceled": True})
+    if r.get("ok"):
+        sub["canceled"] = True
+        set_cdata(c["pub"], sub=sub)
+        until = time.strftime("%Y-%m-%d", time.localtime(sub["until"])) if sub.get("until") else "конца периода"
+        notify_admins("🔁 Пользователь ID %s отменил подписку. Доступ сохранится до %s." % (uid, until))
+        return "Подписка отменена. Автосписаний больше не будет; доступ сохранится до %s." % until
+    return "Не удалось отменить подписку: %s" % (r.get("description") or "ошибка")
 
 
 # ====================== оплата Telegram Stars ======================
@@ -2697,21 +2722,33 @@ def tariffs_enabled():
     return any(t.get("on", True) for t in tariffs())
 
 
+SUB_PERIOD = 2592000   # Telegram Stars: период подписки может быть только 30 дней (сек)
+
+
 def send_invoice(chat, t):
-    """Выставить счёт в Telegram Stars (XTR). provider_token для звёзд не нужен."""
-    desc = "Доступ к VPN: %d дн." % t["days"] + ((" , до %d ГБ/мес" % t["gb"]) if t["gb"] else " , без лимита")
-    r = tg("sendInvoice", {
+    """Выставить счёт в Telegram Stars (XTR). provider_token для звёзд не нужен.
+    Для тарифа-подписки (t['sub']) добавляем subscription_period — Telegram будет
+    списывать звёзды автоматически раз в 30 дней."""
+    if t.get("sub"):
+        desc = "Подписка на VPN: автосписание раз в 30 дней" + ((", до %d ГБ/мес" % t["gb"]) if t["gb"] else ", без лимита")
+    else:
+        desc = "Доступ к VPN: %d дн." % t["days"] + ((", до %d ГБ/мес" % t["gb"]) if t["gb"] else ", без лимита")
+    params = {
         "chat_id": chat, "title": t["label"], "description": desc,
         "payload": "buy:%s" % t["id"], "currency": "XTR",
-        "prices": [{"label": t["label"], "amount": int(t["stars"])}]})
+        "prices": [{"label": t["label"], "amount": int(t["stars"])}]}
+    if t.get("sub"):
+        params["subscription_period"] = SUB_PERIOD
+    r = tg("sendInvoice", params)
     if not r.get("ok"):
         log("sendInvoice failed:", r.get("description"))
         send(chat, "❌ Не удалось выставить счёт: %s" % e(r.get("description", "ошибка")))
     return r
 
 
-def apply_purchase(uid, t, charge_id=None, stars=None):
-    """Выдать/продлить доступ после успешной оплаты (самообслуживание, без одобрения)."""
+def apply_purchase(uid, t, charge_id=None, stars=None, sub_until=None, renewal=False):
+    """Выдать/продлить доступ после успешной оплаты (самообслуживание, без одобрения).
+    sub_until — unix-срок подписки (если платёж подписочный); renewal — автосписание (не первое)."""
     c = client_owned_by(uid)
     created = False
     if not c:
@@ -2734,6 +2771,9 @@ def apply_purchase(uid, t, charge_id=None, stars=None):
     kw["limit_gb"] = t["gb"] or None
     kw["auto_off"] = None
     kw["warned"] = None
+    if sub_until:
+        kw["sub"] = {"charge_id": charge_id, "until": sub_until, "tariff": t["id"],
+                     "stars": stars or t["stars"]}
     set_cdata(pub, **kw)
     tr = load_traffic()                       # оплаченный план — чистый счётчик трафика
     if tr.pop(pub, None) is not None:
@@ -2743,20 +2783,28 @@ def apply_purchase(uid, t, charge_id=None, stars=None):
     # лог платежа
     pay = CFG.setdefault("payments", [])
     pay.append({"uid": uid, "tariff": t["id"], "stars": stars or t["stars"],
-                "charge_id": charge_id, "ts": int(time.time())})
+                "charge_id": charge_id, "ts": int(time.time()), "sub": bool(sub_until)})
     del pay[:-MAX_PAYMENTS_LOG]
     save_cfg()
     # уведомления
     exp = cdata(pub).get("expires")
-    msg = "✅ Оплата получена. Доступ активен%s." % ((" до %s" % exp) if exp else "")
+    tail = (" до %s" % exp) if exp else ""
+    if renewal:                               # автосписание по подписке — коротко
+        send(uid, "🔁 Подписка продлена автоматически. Доступ активен%s." % tail)
+        notify_admins("🔁 Автопродление подписки %s⭐ от <b>%s</b> (ID %s): «%s»%s." % (
+            stars or t["stars"], e(c["name"]), uid, e(t["label"]), tail))
+        return
+    msg = "✅ Оплата получена. Доступ активен%s." % tail
+    if sub_until:
+        msg += "\n🔁 Это подписка — Telegram будет продлевать её раз в 30 дней. Отменить можно в кабинете."
     if created:
-        send(uid, msg + " Ниже — ваша конфигурация.")
+        send(uid, msg + "\nНиже — ваша конфигурация.")
         send_client_conf(uid, c["name"], c["ip"], conf, created=False)
     else:
         send(uid, msg)
     send(uid, *view_cabinet(uid))
-    notify_admins("💳 Оплата %s⭐ от <b>%s</b> (ID %s): тариф «%s». Доступ выдан%s." % (
-        stars or t["stars"], e(c["name"]), uid, e(t["label"]), (" до %s" % exp) if exp else ""))
+    notify_admins("💳 Оплата %s⭐ от <b>%s</b> (ID %s): тариф «%s»%s. Доступ выдан%s." % (
+        stars or t["stars"], e(c["name"]), uid, e(t["label"]), " (подписка)" if sub_until else "", tail))
 
 
 def view_buy(uid):
@@ -2764,7 +2812,8 @@ def view_buy(uid):
     if not ts:
         return "💳 Оплата временно недоступна.", [[btn("⬅️ Назад", "my")]]
     lines = ["💳 <b>Купить доступ к VPN</b>", "Оплата звёздами Telegram. Выберите тариф:"]
-    kb = [[btn("%s — %d⭐" % (t["label"], t["stars"]), "buytar:%s" % t["id"])] for t in ts]
+    kb = [[btn("%s — %d%s" % (t["label"], t["stars"], "⭐/мес 🔁" if t.get("sub") else "⭐"),
+               "buytar:%s" % t["id"])] for t in ts]
     c = client_owned_by(uid)
     kb.append([btn("⬅️ Назад", "my" if c else "umenu")])
     return "\n".join(lines), kb
@@ -2791,12 +2840,14 @@ def view_tariff(tid):
     if not t:
         return "Тариф не найден.", [[btn("⬅️ Оплата", "pay")]]
     lines = ["💳 <b>Тариф</b>", "Название: <b>%s</b>" % e(t["label"]),
-             "Цена: <b>%d⭐</b>" % t["stars"],
+             "Цена: <b>%d⭐</b>%s" % (t["stars"], "/мес" if t.get("sub") else ""),
              "Срок: <b>%d дн.</b>" % t["days"],
              "Лимит: <b>%s</b>" % (("%d ГБ/мес" % t["gb"]) if t["gb"] else "без лимита"),
+             "Тип: <b>%s</b>" % ("🔁 подписка (автосписание раз в 30 дней)" if t.get("sub") else "разовая оплата"),
              "Показывается пользователям: <b>%s</b>" % ("да" if t.get("on", True) else "нет")]
     kb = [[btn("💲 Цена", "tset:%s:stars" % tid), btn("📅 Срок", "tset:%s:days" % tid)],
           [btn("📊 ГБ/мес", "tset:%s:gb" % tid), btn("✏️ Название", "tset:%s:label" % tid)],
+          [btn("🔁 Сделать разовым" if t.get("sub") else "🔁 Сделать подпиской", "tsub:%s" % tid)],
           [btn("🚫 Скрыть" if t.get("on", True) else "✅ Показать", "ttog:%s" % tid),
            btn("🗑 Удалить", "tdel:%s" % tid)],
           [btn("⬅️ Оплата", "pay")]]
@@ -2994,6 +3045,12 @@ def handle_callback(cq):
                     send(uid, "Конфигурация недоступна, обратитесь к администратору.")
             elif data == "buy":
                 show(view_buy(uid))
+            elif data == "subask":
+                show(("Отменить подписку? Автосписания прекратятся, доступ сохранится до конца "
+                      "оплаченного периода.", [[btn("✖️ Да, отменить", "subcancel")], [btn("⬅️ Назад", "my")]]))
+            elif data == "subcancel":
+                send(uid, cancel_subscription(uid))
+                show(view_cabinet(uid))
             elif data.startswith("buytar:"):
                 t = tariff_by_id(data[7:])
                 if not t or not t.get("on", True):
@@ -3170,6 +3227,14 @@ def handle_callback(cq):
             t = tariff_by_id(data[5:])
             if t:
                 t["on"] = not t.get("on", True)
+                save_cfg()
+            show(view_tariff(data[5:]))
+        elif data.startswith("tsub:"):
+            t = tariff_by_id(data[5:])
+            if t:
+                t["sub"] = not t.get("sub")
+                if t["sub"]:
+                    t["days"] = 30   # подписка Telegram — ровно 30 дней на период
                 save_cfg()
             show(view_tariff(data[5:]))
         elif data.startswith("tdel:"):
@@ -3476,8 +3541,10 @@ def handle_payment(uid, sp):
                       "charge_id: <code>%s</code>" % (stars, uid, e(sp.get("invoice_payload", "")), e(charge or "")))
         send(uid, "✅ Оплата получена. Администратор свяжется с вами по поводу доступа.")
         return
+    sub_until = sp.get("subscription_expiration_date") if sp.get("is_recurring") else None
+    renewal = bool(sp.get("is_recurring")) and not sp.get("is_first_recurring")
     try:
-        apply_purchase(uid, t, charge_id=charge, stars=stars)
+        apply_purchase(uid, t, charge_id=charge, stars=stars, sub_until=sub_until, renewal=renewal)
     except Exception:
         log("apply_purchase:", traceback.format_exc())
         notify_admins("⚠️ Оплата %s⭐ от ID %s прошла, но выдача доступа дала сбой. "

@@ -283,6 +283,48 @@ class PaymentsTest(FakeAwg):
         self.assertEqual(cd["expires"], "2030-01-31")   # +30 дней от текущего срока
         self.assertNotIn("limit_gb", cd)                # gb=0 -> без лимита
 
+    def test_send_invoice_subscription_period(self):
+        captured = {}
+
+        def faketg(method, params):
+            captured[method] = params
+            return {"ok": True}
+
+        self.patch("tg", faketg)
+        bot.send_invoice(123, {"id": "s", "label": "Мес", "stars": 100, "days": 30, "gb": 0, "sub": True})
+        self.assertEqual(captured["sendInvoice"]["subscription_period"], bot.SUB_PERIOD)
+        captured.clear()
+        bot.send_invoice(123, {"id": "o", "label": "раз", "stars": 100, "days": 30, "gb": 0})
+        self.assertNotIn("subscription_period", captured["sendInvoice"])
+
+    def test_subscription_purchase_and_renewal(self):
+        bot.set_cdata("AAAA", owner=777, expires="2030-01-01")
+        t = {"id": "s", "label": "Подписка", "stars": 100, "days": 30, "gb": 0, "on": True, "sub": True}
+        bot.apply_purchase(777, t, charge_id="ch_sub", stars=100, sub_until=4102444800)
+        cd = bot.cdata("AAAA")
+        self.assertEqual(cd["sub"]["charge_id"], "ch_sub")
+        self.assertEqual(cd["sub"]["until"], 4102444800)
+        self.assertTrue(bot.CFG["payments"][-1]["sub"])
+        bot.apply_purchase(777, t, charge_id="ch_sub2", stars=100, sub_until=4105123200, renewal=True)
+        self.assertEqual(bot.cdata("AAAA")["expires"], "2030-03-02")   # ещё +30 дней
+        self.assertEqual(bot.cdata("AAAA")["sub"]["charge_id"], "ch_sub2")
+
+    def test_handle_payment_recurring_sets_sub(self):
+        bot.set_cdata("AAAA", owner=777)
+        tid = bot.tariffs()[0]["id"]
+        sp = {"invoice_payload": "buy:%s" % tid, "telegram_payment_charge_id": "chR",
+              "total_amount": 100, "is_recurring": True, "is_first_recurring": True,
+              "subscription_expiration_date": 4102444800}
+        bot.handle_payment(777, sp)
+        self.assertEqual(bot.cdata("AAAA")["sub"]["charge_id"], "chR")
+
+    def test_cancel_subscription(self):
+        bot.set_cdata("AAAA", owner=777, sub={"charge_id": "ch", "until": 4102444800})
+        self.patch("tg", lambda m, p: {"ok": True})
+        msg = bot.cancel_subscription(777)
+        self.assertIn("отменена", msg)
+        self.assertTrue(bot.cdata("AAAA")["sub"]["canceled"])
+
 
 class XrayTest(FakeAwg):
     def test_vless_url(self):
