@@ -659,6 +659,58 @@ class DiagTest(unittest.TestCase):
         self.assertIn("домен доступен", text)
 
 
+class OnboardingTest(unittest.TestCase):
+    def test_links_official(self):
+        t = bot.onboarding_text()
+        self.assertIn("amnezia.org/downloads", t)
+        self.assertIn("github.com/amnezia-vpn/amnezia-client/releases", t)
+
+    def test_howto_back_target(self):
+        self.assertEqual(bot.view_howto(True)[1][0][0]["callback_data"], "my")
+        self.assertEqual(bot.view_howto(False)[1][0][0]["callback_data"], "menu")
+
+
+class RemindersTest(unittest.TestCase):
+    def setUp(self):
+        self._sent = []
+        self._send = bot.send
+        bot.send = lambda chat, text, kb=None: self._sent.append((chat, text))
+        bot.CFG.setdefault("clients", {})["PUBX"] = {"owner": 555}
+
+    def tearDown(self):
+        bot.send = self._send
+        bot.CFG.get("clients", {}).pop("PUBX", None)
+
+    def test_days_until(self):
+        self.assertEqual(bot.days_until("2026-01-10", "2026-01-07"), 3)
+        self.assertEqual(bot.days_until("2026-01-07", "2026-01-07"), 0)
+        self.assertEqual(bot.days_until("2026-01-05", "2026-01-07"), -2)
+
+    def test_expiry_reminder_dedup_then_one_day(self):
+        bot.CFG["clients"]["PUBX"]["expires"] = "2026-01-10"
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), 0, "2026-01-07")
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), 0, "2026-01-07")   # повтор не шлём
+        self.assertEqual(len(self._sent), 1)
+        self.assertIn("через 3 дня", self._sent[0][1])
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), 0, "2026-01-09")   # за день
+        self.assertEqual(len(self._sent), 2)
+        self.assertIn("завтра", self._sent[1][1])
+
+    def test_traffic_reminder_dedup(self):
+        bot.CFG["clients"]["PUBX"]["limit_gb"] = 10
+        used = int(9.5 * bot.GB)
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), used, "2026-01-15")
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), used, "2026-01-15")
+        self.assertEqual(len(self._sent), 1)
+        self.assertIn("лимита", self._sent[0][1])
+
+    def test_no_owner_no_reminder(self):
+        bot.CFG["clients"]["PUBX"].pop("owner", None)
+        bot.CFG["clients"]["PUBX"]["expires"] = "2026-01-10"
+        bot.send_user_reminders("PUBX", bot.cdata("PUBX"), 0, "2026-01-07")
+        self.assertEqual(self._sent, [])
+
+
 class ShareDetectorTest(unittest.TestCase):
     """Пороги из эксперимента в README: 1 устройство — 0 смен / 3 рукопожатия; 2 устройства — от 4 / 10."""
 

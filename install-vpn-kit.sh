@@ -1400,8 +1400,18 @@ def is_over_limit(cd, used):
     return bool(lim) and used >= lim * GB
 
 
+def days_until(datestr, today=None):
+    """Сколько суток до даты YYYY-MM-DD (может быть отрицательным). 999 при ошибке разбора."""
+    try:
+        a = time.mktime(time.strptime(datestr, "%Y-%m-%d"))
+        b = time.mktime(time.strptime(today or today_str(), "%Y-%m-%d"))
+    except (ValueError, OverflowError):
+        return 999
+    return int(round((a - b) / 86400))
+
+
 def auto_disable(pub, reason):
-    """Отключить клиента автоматически (истёк срок/лимит) и уведомить админов."""
+    """Отключить клиента автоматически (истёк срок/лимит) и уведомить админов и владельца."""
     set_cdata(pub, auto_off=reason)
     if pub not in CFG.get("blocked", []):
         set_blocked(pub, True)
@@ -1416,6 +1426,41 @@ def auto_disable(pub, reason):
     log("auto-disable:", reason, c["name"] if c else pub[:8])
     for a in ADMINS:
         send(a, txt, kb)
+    owner = cdata(pub).get("owner")
+    if owner:
+        ukb = [[btn("💳 Продлить", "buy")]] if tariffs_enabled() else None
+        if reason == "expired":
+            send(owner, "⛔ Ваш доступ к VPN приостановлен: истёк срок действия." +
+                 (" Продлите кнопкой ниже." if ukb else " Обратитесь к администратору."), ukb)
+        else:
+            send(owner, "⛔ Ваш доступ к VPN приостановлен: исчерпан месячный лимит трафика. "
+                        "Он возобновится в начале следующего месяца.", ukb)
+
+
+def send_user_reminders(pub, cd, used, today):
+    """Проактивные напоминания владельцу кабинета: скоро истекает срок / близок лимит трафика.
+    Дедуп по полям rem_exp ('<дней>@<дата>') и rem_lim ('YYYY-MM'), чтобы не слать каждую минуту."""
+    owner = cd.get("owner")
+    if not owner:
+        return
+    kb = ([[btn("💳 Продлить", "buy")], [btn("👤 Мой VPN", "my")]] if tariffs_enabled()
+          else [[btn("👤 Мой VPN", "my")]])
+    exp = cd.get("expires")
+    if exp:
+        dl = days_until(exp, today)
+        if dl in (3, 1):
+            tag = "%d@%s" % (dl, exp)
+            if cd.get("rem_exp") != tag:
+                set_cdata(pub, rem_exp=tag)
+                send(owner, "⏳ Ваш доступ к VPN истекает <b>%s</b> (%s). Продлите заранее, чтобы связь "
+                            "не прерывалась." % ("завтра" if dl == 1 else "через 3 дня", exp), kb)
+    lim = cd.get("limit_gb")
+    if lim:
+        frac = used / float(lim * GB)
+        if 0.9 <= frac < 1.0 and cd.get("rem_lim") != today[:7]:
+            set_cdata(pub, rem_lim=today[:7])
+            send(owner, "📊 Израсходовано %d%% месячного лимита трафика (%s из %d ГБ). При достижении "
+                        "лимита доступ приостановится до начала месяца." % (int(frac * 100), hb(used), lim), kb)
 
 
 def check_access(used):
@@ -1442,11 +1487,13 @@ def check_access(used):
             auto_disable(pub, "expired")
         elif over:
             auto_disable(pub, "limit")
-        elif cd.get("expires") == tomorrow and cd.get("warned") != tomorrow:
-            set_cdata(pub, warned=tomorrow)
-            c = find_client(pub)
-            notify_admins("⏳ У клиента <b>%s</b> завтра (%s) истекает срок действия." % (
-                e(c["name"]) if c else pub[:8], tomorrow))
+        else:
+            if cd.get("expires") == tomorrow and cd.get("warned") != tomorrow:
+                set_cdata(pub, warned=tomorrow)
+                c = find_client(pub)
+                notify_admins("⏳ У клиента <b>%s</b> завтра (%s) истекает срок действия." % (
+                    e(c["name"]) if c else pub[:8], tomorrow))
+            send_user_reminders(pub, cd, u, today)
 
 
 # ====================== бэкап и обновление ======================
@@ -3089,6 +3136,29 @@ def do_approve(uid, days, gb):
     return name, ip
 
 
+# ---------- онбординг пользователя «как подключить» ----------
+AMNEZIA_DL = ("• Все платформы (официально): https://amnezia.org/downloads\n"
+              "• Зеркало, если сайт недоступен: https://storage.googleapis.com/amnezia/amnezia.org\n"
+              "• GitHub (apk/exe/dmg): https://github.com/amnezia-vpn/amnezia-client/releases/latest")
+
+
+def onboarding_text():
+    return ("<b>❓ Как подключить VPN</b>\n\n"
+            "1. Установите приложение <b>AmneziaVPN</b> (Android 9+, iOS 16+, Windows 10/11, macOS, Linux):\n"
+            + AMNEZIA_DL + "\n\n"
+            "2. Откройте приложение и нажмите <b>«+»</b> (добавить конфигурацию).\n"
+            "3. Импортируйте полученные от бота данные любым способом:\n"
+            "   — <b>«Файл с настройками»</b> → выберите файл <code>.conf</code>;\n"
+            "   — или <b>QR-код</b> → отсканируйте присланный QR;\n"
+            "   — или <b>«Ввести вручную»/«Вставить»</b> → вставьте ссылку <code>vpn://…</code>.\n"
+            "4. Дождитесь импорта и нажмите кнопку подключения.\n\n"
+            "Если какое-то приложение не работает под VPN — напишите администратору.")
+
+
+def view_howto(is_user):
+    return onboarding_text(), [[btn("⬅️ Назад", "my" if is_user else "menu")]]
+
+
 def view_cabinet(uid):
     c = client_owned_by(uid)
     if not c:
@@ -3132,7 +3202,7 @@ def view_cabinet(uid):
         kb.append([btn("📄 Моя конфигурация + QR", "myconf")])
     if tariffs_enabled():
         kb.append([btn("💳 Купить / продлить", "buy")])
-    kb.append([btn("🔄 Обновить", "my")])
+    kb.append([btn("❓ Как подключить", "howto"), btn("🔄 Обновить", "my")])
     return "\n".join(lines), kb
 
 
@@ -3409,7 +3479,8 @@ def send_client_conf(chat, name, ip, conf, created=False):
         if png2:
             send_photo(chat, png2, "QR для AmneziaVPN — сервер «%s»" % e(sn))
         send(chat, "Ссылка для <b>AmneziaVPN</b> (сервер «%s») — скопировать и в приложении «+» → "
-                   "«Ввести вручную»/«Вставить»:\n<code>%s</code>" % (e(sn), e(uri)))
+                   "«Ввести вручную»/«Вставить»:\n<code>%s</code>" % (e(sn), e(uri)),
+             [[btn("❓ Как подключить", "howto")]])
     except Exception:
         log("vpn_uri:", traceback.format_exc())
 
@@ -3428,6 +3499,10 @@ def handle_callback(cq):
 
     def wait(text):
         edit(chat, mid, "⏳ " + text)
+
+    if data == "howto":
+        show(view_howto(uid not in ADMINS))
+        return
 
     if uid not in ADMINS:
         # кабинет обычного пользователя — только свои кнопки
