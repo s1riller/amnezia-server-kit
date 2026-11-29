@@ -498,6 +498,57 @@ class ClientConfTest(unittest.TestCase):
         self.assertLessEqual(len(name) - len(".conf"), 15)   # имя туннеля WireGuard — до 15 символов
 
 
+class ConnectivityTest(unittest.TestCase):
+    """IPv6 заворачивается в туннель только при route_ipv6; иначе — только IPv4 (фикс Gemini/Google)."""
+
+    def tearDown(self):
+        bot.CFG.pop("route_ipv6", None)
+
+    def test_allowed_ips_default_ipv4_only(self):
+        bot.CFG.pop("route_ipv6", None)
+        self.assertEqual(bot.client_allowed_ips(), "0.0.0.0/0")
+
+    def test_allowed_ips_with_ipv6(self):
+        bot.CFG["route_ipv6"] = True
+        self.assertEqual(bot.client_allowed_ips(), "0.0.0.0/0, ::/0")
+
+    def test_build_conf_no_ipv6_blackhole_by_default(self):
+        bot.CFG.pop("route_ipv6", None)
+        iface = bot.block_items(bot.split_blocks(SERVER_CONF)[0])
+        orig = bot.server_ip
+        bot.server_ip = lambda: "203.0.113.5"
+        try:
+            text = bot.build_client_conf("PRIV", "10.8.1.7", iface, "SPUB", "PSK")
+        finally:
+            bot.server_ip = orig
+        self.assertIn("AllowedIPs = 0.0.0.0/0", text)
+        self.assertNotIn("::/0", text)
+
+
+class ReissueIpv6Test(FakeAwg):
+    def setUp(self):
+        super().setUp()
+        self._sent = []
+        self.patch("send", lambda *a, **k: self._sent.append(a))
+        self.patch("send_client_conf", lambda *a, **k: None)
+
+    def tearDown(self):
+        bot.CFG.pop("route_ipv6", None)
+        super().tearDown()
+
+    def test_reissue_switches_off_ipv6(self):
+        bot.CFG["route_ipv6"] = True
+        c = bot.create_client("Тест")
+        self.assertIn("::/0", c["conf"])
+        bot.CFG["route_ipv6"] = False
+        reissued, unowned, appmade = bot.reissue_allowed_ips()
+        with open(bot.conf_path(c["pub"]), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("AllowedIPs = 0.0.0.0/0", text)
+        self.assertNotIn("::/0", text)
+        self.assertIn("Тест", unowned)   # у свежего клиента нет кабинета (owner)
+
+
 class ShareDetectorTest(unittest.TestCase):
     """Пороги из эксперимента в README: 1 устройство — 0 смен / 3 рукопожатия; 2 устройства — от 4 / 10."""
 

@@ -596,6 +596,38 @@ def gen_keys():
     return priv, pub
 
 
+_ipv6_cache = {"ts": 0.0, "ok": None}
+
+
+def server_ipv6_ok():
+    """Есть ли у сервера рабочий ГЛОБАЛЬНЫЙ IPv6 (маршрут по умолчанию + глобальный адрес). Кэш ~5 мин."""
+    now = time.time()
+    if _ipv6_cache["ok"] is not None and now - _ipv6_cache["ts"] < 300:
+        return _ipv6_cache["ok"]
+    ok = False
+    rc, out, _ = run(["ip", "-6", "-o", "route", "get", "2001:4860:4860::8888"], timeout=6)
+    if rc == 0:
+        m = re.search(r"\bsrc (\S+)", out)
+        if m:
+            try:
+                ok = ipaddress.ip_address(m.group(1)).is_global
+            except ValueError:
+                ok = False
+    _ipv6_cache.update(ts=now, ok=ok)
+    return ok
+
+
+def ipv6_enabled():
+    """Заворачивать ли IPv6 (::/0) в туннель. По умолчанию ВЫКЛ: без сквозного IPv6 на сервере
+    маршрут ::/0 создаёт «чёрную дыру» — приложения, предпочитающие IPv6 (Gemini, сервисы Google,
+    Samsung), зависают или показывают «нет сети». Включать только при настроенном IPv6 на сервере."""
+    return bool(CFG.get("route_ipv6"))
+
+
+def client_allowed_ips():
+    return "0.0.0.0/0, ::/0" if ipv6_enabled() else "0.0.0.0/0"
+
+
 def build_client_conf(priv, ip, iface_items, spub, psk):
     iface = dict(iface_items)
     skip = {"PrivateKey", "Address", "ListenPort", "MTU", "DNS", "PreUp", "PostUp", "PreDown",
@@ -604,7 +636,7 @@ def build_client_conf(priv, ip, iface_items, spub, psk):
              "DNS = " + CLIENT_DNS, "MTU = " + CLIENT_MTU]
     lines += ["%s = %s" % (k, v) for k, v in iface_items if k not in skip]
     lines += ["", "[Peer]", "PublicKey = " + spub, "PresharedKey = " + psk,
-              "AllowedIPs = 0.0.0.0/0, ::/0",
+              "AllowedIPs = " + client_allowed_ips(),
               "Endpoint = %s:%s" % (server_ip(), iface.get("ListenPort")),
               "PersistentKeepalive = 25", ""]
     return "\n".join(lines)
@@ -646,7 +678,7 @@ def build_vpn_uri(conf_text, name):
     iface, peer = _conf_sections(conf_text)
     host, _, port = peer.get("Endpoint", "").rpartition(":")
     dns = [d.strip() for d in iface.get("DNS", CLIENT_DNS).split(",") if d.strip()]
-    allowed = [a.strip() for a in peer.get("AllowedIPs", "0.0.0.0/0, ::/0").split(",") if a.strip()]
+    allowed = [a.strip() for a in peer.get("AllowedIPs", client_allowed_ips()).split(",") if a.strip()]
     last = {
         "allowed_ips": allowed,
         "client_ip": iface.get("Address", "").split(",")[0].strip(),
@@ -1632,6 +1664,35 @@ def reissue_after_rotation(newvals):
     return reissued, unowned, appmade
 
 
+def reissue_allowed_ips():
+    """Переписать строку AllowedIPs в сохранённых конфигах клиентов под текущий режим IPv6
+    и разослать владельцам кабинета. -> (отправлено, без_кабинета, из_приложения)."""
+    want = client_allowed_ips()
+    reissued, unowned, appmade = [], [], 0
+    for c in get_clients():
+        pub = c["pub"]
+        if not c["has_conf"]:
+            appmade += 1
+            continue
+        try:
+            with open(conf_path(pub), encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        new = _set_conf_param(text, "AllowedIPs", want)
+        if new == text:
+            continue   # уже в нужном режиме — не трогаем и не спамим
+        save_client_conf(pub, new)
+        owner = cdata(pub).get("owner")
+        if owner:
+            send(owner, "🔄 Обновлены сетевые настройки VPN — вот новая конфигурация. Старую можно удалить.")
+            send_client_conf(owner, c["name"], c["ip"], new)
+            reissued.append(c["name"])
+        else:
+            unowned.append(c["name"])
+    return reissued, unowned, appmade
+
+
 def do_rotate_obfs(chat):
     send(chat, "⏳ Меняю маскировку (H1–H4) и перезапускаю VPN (~10 c, клиенты переподключатся)…")
     newvals = gen_headers()
@@ -2127,6 +2188,45 @@ def view_ru_allow():
 REPORT_LABELS = {"daily": "ежедневно", "weekly": "еженедельно (пн)", "off": "выключен"}
 
 
+def view_net():
+    srv6 = server_ipv6_ok()
+    on = ipv6_enabled()
+    lines = ["<b>🌐 Сеть и связность</b>",
+             "IPv6 у сервера: <b>%s</b>" % ("есть" if srv6 else "нет"),
+             "Маршрут IPv6 в туннель (<code>::/0</code>): <b>%s</b>" % ("включён" if on else "выключен")]
+    if not on:
+        lines.append("\nСейчас в туннель заворачивается только IPv4. Это чинит приложения, которые "
+                     "предпочитают IPv6 (Gemini, сервисы Google, Samsung/Galaxy Wearable): без сквозного "
+                     "IPv6 маршрут <code>::/0</code> создаёт «чёрную дыру» — такие приложения зависают "
+                     "или пишут «нет сети».")
+    else:
+        lines.append("\n⚠️ IPv6 заворачивается в туннель. Если на сервере нет рабочего IPv6 или клиентам "
+                     "не выдаётся IPv6-адрес, часть приложений (Gemini, Google) будет зависать. Включайте "
+                     "только при настроенном сквозном IPv6.")
+    lines.append("\n«Перевыпустить» перепишет сохранённые конфиги под текущий режим и разошлёт их "
+                 "клиентам с кабинетом; остальных раздайте вручную. Новые конфиги и так выдаются в этом режиме.")
+    kb = [[btn("📤 Перевыпустить конфиги клиентам", "netreiss")],
+          [btn("🔸 Выключить IPv6 в туннеле" if on else "🔹 Включить IPv6 в туннеле", "net6tgl")],
+          [btn("⬅️ Сервис", "service")]]
+    return "\n".join(lines), kb
+
+
+def do_reissue_net(chat):
+    send(chat, "⏳ Перевыпускаю конфиги под текущий режим сети…")
+    reissued, unowned, appmade = reissue_allowed_ips()
+    if not reissued and not unowned:
+        send(chat, "✅ Все конфиги с кабинетом уже в нужном режиме — менять нечего." + (
+            "\nСозданных в приложении Amnezia: %d — их переимпортируйте вручную." % appmade if appmade else ""),
+             [[btn("⬅️ Сеть", "net")]])
+        return
+    txt = ["✅ Готово.", "Перевыпущено и отправлено клиентам с кабинетом: %d" % len(reissued)]
+    if unowned:
+        txt.append("Без кабинета — раздайте вручную (карточка клиента → «Конфиг + QR»): %d" % len(unowned))
+    if appmade:
+        txt.append("Созданы в приложении Amnezia — переимпортируйте: %d" % appmade)
+    send(chat, "\n".join(txt), [[btn("⬅️ Сеть", "net")]])
+
+
 def view_service():
     mode = CFG.get("report", "daily")
     ver = kit_option("KIT_VERSION", "?")
@@ -2143,6 +2243,7 @@ def view_service():
           [btn("💾 Бэкап в Telegram", "backup"), btn("🔑 Пароль бэкапа", "bpass")],
           [btn("🩺 Канарейка", "canary"), btn("🕵️ Маскировка", "obfs")],
           [btn("🧅 XRay (запасной протокол)", "xray")],
+          [btn("🌐 Сеть (связность, IPv6)", "net")],
           [btn("⬆️ Обновить набор" if nv else "⬆️ Проверить обновления", "update")],
           [btn("📈 Отчёт: %s" % REPORT_LABELS[mode], "reptgl")],
           [btn("🔄 Перезапустить VPN", "ask:rvpn")],
@@ -2905,6 +3006,14 @@ def handle_callback(cq):
             show(view_bpass())
         elif data == "canary":
             show(view_canary())
+        elif data == "net":
+            show(view_net())
+        elif data == "net6tgl":
+            CFG["route_ipv6"] = not CFG.get("route_ipv6")
+            save_cfg()
+            show(view_net())
+        elif data == "netreiss":
+            do_reissue_net(chat)
         elif data == "obfs":
             show(view_obfs())
         elif data == "obfsrot":
