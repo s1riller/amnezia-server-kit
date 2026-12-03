@@ -2,6 +2,7 @@
 
 Запуск (Linux, из корня репозитория):  python3 -m unittest discover -s tests -v
 """
+import base64
 import importlib.util
 import ipaddress
 import json
@@ -362,6 +363,43 @@ class XrayTest(FakeAwg):
         bot.CFG["xray"] = {"privkey": "PK"}
         self.assertTrue(bot.xray_installed())
         self.assertEqual(bot.xray_sni(), "www.microsoft.com")   # дефолт, если sni не задан
+
+
+class SubTest(FakeAwg):
+    def tearDown(self):
+        for k in ("sub_enabled", "sub_host", "xray"):
+            bot.CFG.pop(k, None)
+        super().tearDown()
+
+    def test_token_roundtrip(self):
+        t1 = bot.sub_token("AAAA")
+        self.assertTrue(t1)
+        self.assertEqual(bot.sub_token("AAAA"), t1)            # стабилен
+        self.assertEqual(bot.client_by_sub_token(t1), "AAAA")
+        self.assertIsNone(bot.client_by_sub_token("nope"))
+
+    def test_sub_url_format(self):
+        bot.CFG["sub_host"] = "vpn.example.com"
+        self.assertTrue(bot.sub_url("AAAA").startswith(
+            "http://vpn.example.com:%d/sub/" % bot.SUB_PORT))
+
+    def test_payload_empty_without_xray(self):
+        body, _ = bot.sub_payload("AAAA")
+        self.assertIsNone(body)
+
+    def test_payload_with_xray(self):
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PUBKEY", "sid": "abcd1234",
+                           "port": 443, "sni": "www.microsoft.com"}
+        bot.set_cdata("AAAA", xray_uuid="11111111-2222-3333-4444-555555555555",
+                      limit_gb=10, expires="2030-01-10")
+        body, headers = bot.sub_payload("AAAA")
+        self.assertIsNotNone(body)
+        decoded = base64.b64decode(body).decode()
+        self.assertIn("vless://", decoded)
+        self.assertIn("security=reality", decoded)
+        self.assertIn("download=0", headers["Subscription-Userinfo"])
+        self.assertIn("total=%d" % (10 * bot.GB), headers["Subscription-Userinfo"])
+        self.assertIn("Profile-Title", headers)
 
 
 class CanaryTest(FakeAwg):

@@ -11,6 +11,7 @@ import base64
 import collections
 import fcntl
 import html
+import http.server
 import ipaddress
 import json
 import math
@@ -2006,6 +2007,210 @@ def remove_xray(pub):
         xray_restart()
 
 
+# ====================== подписка для Happ (HTTP, MVP) ======================
+# Бот поднимает лёгкий HTTP-сервер на SUB_PORT и по токену отдаёт клиенту base64-список
+# его ссылок (VLESS из XRay) + заголовки Happ (profile-title, subscription-userinfo).
+# По HTTP (без TLS): доступ ограничен токеном в ссылке. Для TLS нужен домен (отдельный шаг).
+SUB_PORT = 8880
+_sub_httpd = None
+_sub_lock = threading.Lock()
+
+
+def sub_enabled():
+    return bool(CFG.get("sub_enabled"))
+
+
+def sub_host():
+    """Хост для ссылки-подписки: заданный админом или внешний IP сервера."""
+    return (CFG.get("sub_host") or "").strip() or server_ip()
+
+
+def sub_token(pub, create=True):
+    tok = cdata(pub).get("sub_token")
+    if not tok and create:
+        tok = base64.urlsafe_b64encode(os.urandom(12)).decode().rstrip("=")
+        set_cdata(pub, sub_token=tok)
+    return tok
+
+
+def client_by_sub_token(tok):
+    if not tok:
+        return None
+    for pub, cd in CFG.get("clients", {}).items():
+        if cd.get("sub_token") == tok:
+            return pub
+    return None
+
+
+def sub_url(pub):
+    return "http://%s:%d/sub/%s" % (sub_host(), SUB_PORT, sub_token(pub))
+
+
+def _title_header(name):
+    """profile-title: ASCII — как есть; иначе base64 (заголовки HTTP не любят не-ASCII)."""
+    name = name[:25]
+    try:
+        name.encode("ascii")
+        return name
+    except UnicodeEncodeError:
+        return "base64:" + base64.b64encode(name.encode()).decode()
+
+
+def sub_payload(pub):
+    """(тело base64, заголовки Happ) для клиента, или (None, {}), если отдавать нечего."""
+    cd = cdata(pub)
+    links = []
+    if cd.get("xray_uuid") and xray_installed():
+        links.append(vless_url(pub))
+    if not links:
+        return None, {}
+    body = base64.b64encode("\n".join(links).encode()).decode()
+    used = used_bytes(pub)
+    total = (cd.get("limit_gb") or 0) * GB
+    expire = 0
+    if cd.get("expires"):
+        try:
+            expire = int(time.mktime(time.strptime(cd["expires"], "%Y-%m-%d"))) + 86400
+        except (ValueError, OverflowError):
+            expire = 0
+    headers = {
+        "Profile-Title": _title_header(srv_name()),
+        "Subscription-Userinfo": "upload=0; download=%d; total=%d; expire=%d" % (used, total, expire),
+        "Profile-Update-Interval": "12",
+        "Content-Type": "text/plain; charset=utf-8",
+    }
+    return body, headers
+
+
+class _SubHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _deny(self, code=404):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        try:
+            if not sub_enabled():
+                return self._deny(503)
+            path = self.path.split("?", 1)[0]
+            if not path.startswith("/sub/"):
+                return self._deny()
+            pub = client_by_sub_token(path[len("/sub/"):].strip("/"))
+            if not pub:
+                return self._deny()
+            cd = cdata(pub)
+            if is_blocked(pub) or cd.get("auto_off") or is_expired(cd):
+                return self._deny(403)
+            body, headers = sub_payload(pub)
+            if not body:
+                return self._deny()
+            data = body.encode()
+            self.send_response(200)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception:
+            log("sub handler:", traceback.format_exc())
+            try:
+                self._deny(500)
+            except Exception:
+                pass
+
+
+def start_sub_server():
+    global _sub_httpd
+    with _sub_lock:
+        if _sub_httpd is not None:
+            return True
+        try:
+            httpd = http.server.ThreadingHTTPServer(("0.0.0.0", SUB_PORT), _SubHandler)
+        except OSError as ex:
+            log("sub server bind:", ex)
+            return False
+        _sub_httpd = httpd
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log("sub server on :%d" % SUB_PORT)
+        return True
+
+
+def stop_sub_server():
+    global _sub_httpd
+    with _sub_lock:
+        if _sub_httpd is not None:
+            try:
+                _sub_httpd.shutdown()
+                _sub_httpd.server_close()
+            except Exception:
+                pass
+            _sub_httpd = None
+
+
+def sub_firewall(open_):
+    """Открыть/закрыть порт подписки в ufw, если он активен (best-effort)."""
+    rc, out, _ = run(["ufw", "status"], timeout=10)
+    if rc != 0 or "Status: active" not in out:
+        return
+    if open_:
+        run(["ufw", "allow", "%d/tcp" % SUB_PORT], timeout=15)
+    else:
+        run(["ufw", "delete", "allow", "%d/tcp" % SUB_PORT], timeout=15)
+
+
+def set_sub_enabled(on):
+    CFG["sub_enabled"] = bool(on)
+    save_cfg()
+    if on:
+        start_sub_server()
+        sub_firewall(True)
+    else:
+        stop_sub_server()
+        sub_firewall(False)
+
+
+def view_sub():
+    on = sub_enabled()
+    lines = ["<b>🔗 Подписки для Happ</b>",
+             "Статус: <b>%s</b>" % ("включены" if on else "выключены"),
+             "Адрес подписки: <code>http://%s:%d/sub/…</code>" % (e(sub_host()), SUB_PORT)]
+    if not xray_installed():
+        lines.append("\n⚠️ Подписка отдаёт VLESS (XRay). Сначала установите XRay (⚙️ Сервис → 🧅 XRay) и "
+                     "выдайте его клиентам — иначе подписка будет пустой.")
+    lines.append("\nКак выдать клиенту: его карточка → «🔗 Подписка (Happ)». Пользователь добавляет ссылку в "
+                 "Happ как подписку — она обновляется сама и показывает срок и остаток трафика.")
+    lines.append("\n⚠️ По HTTP список конфигов идёт без шифрования (доступ ограничен токеном в ссылке). "
+                 "Порт <b>%d</b> должен быть открыт у хостера." % SUB_PORT)
+    kb = [[btn("🔴 Выключить" if on else "🟢 Включить", "subtgl")],
+          [btn("✏️ Хост в ссылке", "subhost")],
+          [btn("⬅️ Сервис", "service")]]
+    return "\n".join(lines), kb
+
+
+def give_sub(chat, pub):
+    c = find_client(pub)
+    if not sub_enabled():
+        send(chat, "🔗 Подписки выключены. Включите: ⚙️ Сервис → «🔗 Подписки для Happ».",
+             [[btn("🔗 Подписки", "sub")], [btn("👤 Клиент", "c:" + pub)]])
+        return
+    if not (cdata(pub).get("xray_uuid") and xray_installed()):
+        send(chat, "Сначала выдайте этому клиенту XRay (кнопка «🧅 Дать XRay») — подписка несёт VLESS.",
+             [[btn("👤 Клиент", "c:" + pub)]])
+        return
+    url = sub_url(pub)
+    send(chat, "🔗 <b>Подписка Happ</b> для <b>%s</b>.\nДобавьте ссылку в Happ как подписку (Subscription) — "
+               "она сама обновляется и показывает срок/трафик:\n<code>%s</code>" % (e(c["name"] if c else "?"), e(url)),
+         [[btn("🗑 Сбросить ссылку", "subrst:" + pub), btn("👤 Клиент", "c:" + pub)]])
+    png = qr_png(url)
+    if png:
+        send_photo(chat, png, "QR подписки Happ для «%s»" % e(c["name"] if c else "?"))
+
+
 def view_xray():
     c = xray_cfg()
     if not xray_installed():
@@ -2348,6 +2553,8 @@ def view_client(pub):
             kb.append([btn("🧅 XRay-ссылка", "cxray:" + pub), btn("🧅 Убрать XRay", "cxroff:" + pub)])
         else:
             kb.append([btn("🧅 Дать XRay (запасной вход)", "cxray:" + pub)])
+    if sub_enabled() and cd.get("xray_uuid"):
+        kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
     kb.append([btn("🔑 Новый ключ", "crk:" + pub),
                btn("✅ Включить" if blocked else "⛔ Отключить", ("cunb:" if blocked else "cblk:") + pub)])
     kb.append([btn("🗑 Удалить", "cdel:" + pub)])
@@ -2726,7 +2933,7 @@ def view_service():
           [btn("💾 Бэкап в Telegram", "backup"), btn("🔑 Пароль бэкапа", "bpass")],
           [btn("🗓 Автобэкап: %s" % AB_LABELS[ab], "abtgl")],
           [btn("🩺 Канарейка", "canary"), btn("🕵️ Маскировка", "obfs")],
-          [btn("🧅 XRay (запасной протокол)", "xray")],
+          [btn("🧅 XRay (запасной протокол)", "xray"), btn("🔗 Подписки (Happ)", "sub")],
           [btn("🌐 Сеть (связность, IPv6)", "net"), btn("🖥 Серверы", "servers")],
           [btn("⬆️ Обновить набор" if nv else "⬆️ Проверить обновления", "update")],
           [btn("📈 Отчёт: %s" % REPORT_LABELS[mode], "reptgl")],
@@ -3591,6 +3798,24 @@ def handle_callback(cq):
             show(view_bpass())
         elif data == "canary":
             show(view_canary())
+        elif data == "sub":
+            show(view_sub())
+        elif data == "subtgl":
+            set_sub_enabled(not sub_enabled())
+            show(view_sub())
+        elif data == "subhost":
+            pending[chat] = "subhost"
+            show(("✏️ Отправьте хост (домен или IP) для ссылок-подписок, или <code>-</code> чтобы "
+                  "вернуть внешний IP сервера. Сейчас: <code>%s</code>. /cancel — отмена" % e(sub_host()),
+                  [[btn("⬅️ Подписки", "sub")]]))
+        elif data.startswith("csub:"):
+            give_sub(chat, data[5:])
+        elif data.startswith("subrst:"):
+            pub = data[7:]
+            set_cdata(pub, sub_token=None)
+            sub_token(pub)   # выдать новый
+            send(chat, "🗑 Ссылка-подписка сброшена — старая больше не работает.")
+            give_sub(chat, pub)
         elif data == "servers":
             show(view_servers())
         elif data == "srvadd":
@@ -3873,6 +4098,23 @@ def handle_message(m):
         send(chat, "✅ Готово. <code>%s</code> больше не блокируется." % e(v) if rc == 0
              else "❌ Не удалось применить: %s" % e(err.strip()[:200]))
         send(chat, *view_ru_allow())
+        return
+    if pend == "subhost" and text and not text.startswith("/"):
+        pending.pop(chat, None)
+        v = text.strip()
+        if v == "-":
+            CFG.pop("sub_host", None)
+            save_cfg()
+            send(chat, "✅ Хост сброшен — в ссылках будет внешний IP сервера.")
+        elif re.fullmatch(r"[A-Za-z0-9.\-:]{1,100}", v):
+            CFG["sub_host"] = v
+            save_cfg()
+            send(chat, "✅ Хост для подписок: <code>%s</code>" % e(v))
+        else:
+            send(chat, "Это не похоже на домен/IP. Повторите или /cancel.")
+            pending[chat] = "subhost"
+            return
+        send(chat, *view_sub())
         return
     if pend == "srvadd" and text and not text.startswith("/"):
         parsed = parse_ssh_line(text.strip())
@@ -4238,6 +4480,8 @@ def main():
     ]})
     threading.Thread(target=monitor, daemon=True).start()
     threading.Thread(target=share_watch, daemon=True).start()
+    if sub_enabled():
+        start_sub_server()
     offset = None
     while True:
         try:
