@@ -364,6 +364,31 @@ class XrayTest(FakeAwg):
         self.assertTrue(bot.xray_installed())
         self.assertEqual(bot.xray_sni(), "www.microsoft.com")   # дефолт, если sni не задан
 
+    def test_build_config_has_stats_and_email(self):
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PB", "sid": "sid", "port": 443}
+        bot.set_cdata("AAAA", xray_uuid="11111111-2222-3333-4444-555555555555")
+        conf = bot.xray_build_config()
+        self.assertIn("stats", conf)
+        self.assertEqual(conf["api"]["services"], ["StatsService"])
+        self.assertTrue(conf["policy"]["levels"]["0"]["statsUserUplink"])
+        vless = conf["inbounds"][0]
+        self.assertEqual(vless["settings"]["clients"][0]["email"], "AAAA")
+        api_in = [i for i in conf["inbounds"] if i.get("tag") == "api"]
+        self.assertEqual(api_in[0]["port"], bot.XRAY_API_PORT)
+
+    def test_xray_stats_parse(self):
+        sample = json.dumps({"stat": [
+            {"name": "user>>>AAAA>>>traffic>>>uplink", "value": "100"},
+            {"name": "user>>>AAAA>>>traffic>>>downlink", "value": "250"},
+            {"name": "inbound>>>api>>>traffic>>>uplink", "value": "5"}]})
+        orig = bot.run
+        bot.run = lambda cmd, **k: (0, sample, "") if "statsquery" in cmd else (0, "", "")
+        try:
+            st = bot.xray_stats()
+        finally:
+            bot.run = orig
+        self.assertEqual(st["AAAA"], {"up": 100, "down": 250})
+
 
 class SubTest(FakeAwg):
     def tearDown(self):

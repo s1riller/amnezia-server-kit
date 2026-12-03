@@ -2513,27 +2513,82 @@ def xray_gen_keys():
     return vals[0], vals[1]
 
 
-def xray_write_config():
-    """Собрать config.json из настроек и UUID клиентов, записать на хост (смонтирован в контейнер)."""
+XRAY_API_PORT = 10085
+
+
+def xray_email(pub):
+    """Идентификатор клиента в статистике XRay (ключ per-user stats)."""
+    return pub
+
+
+def xray_build_config():
+    """Собрать dict config.json: VLESS Reality + StatsService API (онлайн/трафик по клиентам)."""
     c = xray_cfg()
-    clients = [{"id": cdata(pub).get("xray_uuid"), "flow": "xtls-rprx-vision"}
+    clients = [{"id": cdata(pub).get("xray_uuid"), "flow": "xtls-rprx-vision", "email": xray_email(pub)}
                for pub in CFG.get("clients", {}) if cdata(pub).get("xray_uuid")]
-    conf = {
+    return {
         "log": {"loglevel": "warning"},
+        "stats": {},
+        "api": {"tag": "api", "services": ["StatsService"]},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+                   "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
         "inbounds": [{
             "listen": "0.0.0.0", "port": c.get("port", 443), "protocol": "vless",
             "settings": {"clients": clients, "decryption": "none"},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
                 "dest": xray_sni() + ":443", "serverNames": [xray_sni()],
                 "privateKey": c.get("privkey", ""), "shortIds": [c.get("sid", "")]}},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}],
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}, {
+            "listen": "127.0.0.1", "port": XRAY_API_PORT, "protocol": "dokodemo-door",
+            "settings": {"address": "127.0.0.1"}, "tag": "api"}],
         "outbounds": [{"protocol": "freedom"}],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]},
     }
+
+
+def xray_write_config():
+    """Записать config.json на хост (смонтирован в контейнер)."""
     os.makedirs(XRAY_DIR, exist_ok=True)
     tmp = XRAY_CONF + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(conf, f, indent=2, ensure_ascii=False)
+        json.dump(xray_build_config(), f, indent=2, ensure_ascii=False)
     os.replace(tmp, XRAY_CONF)
+
+
+def xray_stats():
+    """Трафик по клиентам XRay через StatsService. -> {email: {'up':байт,'down':байт}} или {}."""
+    rc, out, _ = run(["docker", "exec", XRAY_CONTAINER, "xray", "api", "statsquery",
+                      "--server=127.0.0.1:%d" % XRAY_API_PORT], timeout=15)
+    res = {}
+    if rc != 0:
+        return res
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return res
+    for s in data.get("stat") or []:
+        parts = (s.get("name") or "").split(">>>")
+        if len(parts) == 4 and parts[0] == "user" and parts[2] == "traffic":
+            d = res.setdefault(parts[1], {"up": 0, "down": 0})
+            try:
+                val = int(s.get("value") or 0)
+            except (TypeError, ValueError):
+                val = 0
+            if parts[3] == "uplink":
+                d["up"] = val
+            elif parts[3] == "downlink":
+                d["down"] = val
+    return res
+
+
+def xray_online(pub):
+    """Сколько онлайн-соединений у клиента XRay сейчас (best-effort). -> int или None, если недоступно."""
+    rc, out, _ = run(["docker", "exec", XRAY_CONTAINER, "xray", "api", "statsonline",
+                      "--server=127.0.0.1:%d" % XRAY_API_PORT, "-email", xray_email(pub)], timeout=10)
+    if rc != 0:
+        return None
+    m = re.search(r"(\d+)", out)
+    return int(m.group(1)) if m else None
 
 
 def xray_restart():
@@ -3228,6 +3283,18 @@ def view_client(pub):
     seen = cd.get("sub_seen")
     if seen:
         lines.append("🔗 Подписка: загружена %s, %s" % (e(seen.get("app", "?")), ago(seen.get("ts"))))
+    if cd.get("xray_uuid") and xray_installed():
+        try:
+            st = xray_stats().get(xray_email(pub))
+            if st and (st["up"] or st["down"]):
+                lines.append("🧅 XRay (Happ/VLESS): ↓ %s ↑ %s" % (hb(st["down"]), hb(st["up"])))
+            else:
+                lines.append("🧅 XRay (Happ/VLESS): трафика пока нет")
+            on = xray_online(pub)
+            if on:
+                lines.append("🟢 XRay онлайн: %d соедин." % on)
+        except Exception:
+            lines.append("🧅 XRay: статистика недоступна")
     kb = []
     try:
         agc = ag_client_by_ip(c["ip"])
@@ -5233,6 +5300,19 @@ def main():
     threading.Thread(target=share_watch, daemon=True).start()
     if sub_enabled():
         start_sub_server()
+    if xray_installed():   # миграция: включить статистику XRay в конфигах без неё
+        try:
+            with open(XRAY_CONF, encoding="utf-8") as f:
+                need = '"api"' not in f.read()
+        except OSError:
+            need = True
+        if need:
+            try:
+                xray_write_config()
+                xray_restart()
+                log("xray config migrated to stats-enabled")
+            except Exception:
+                log("xray migrate:", traceback.format_exc())
     offset = None
     while True:
         try:
