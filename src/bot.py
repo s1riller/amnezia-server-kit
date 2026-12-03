@@ -2100,16 +2100,21 @@ def xray_build_config():
         "api": {"tag": "api", "services": ["StatsService"]},
         "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
                    "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
+        # DNS через AdGuard: рекламные/трекерные домены он резолвит в 0.0.0.0 → соединение не
+        # устанавливается, реклама режется теми же фильтрами, что и у AmneziaWG. Фолбэк 1.1.1.1,
+        # если AdGuard недоступен (тогда без фильтрации, но интернет работает).
+        "dns": {"servers": [ADGUARD_IP, "1.1.1.1"]},
         "inbounds": [{
             "listen": "0.0.0.0", "port": c.get("port", 443), "protocol": "vless",
             "settings": {"clients": clients, "decryption": "none"},
             "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
                 "dest": xray_sni() + ":443", "serverNames": [xray_sni()],
                 "privateKey": c.get("privkey", ""), "shortIds": [c.get("sid", "")]}},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}}, {
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}}, {
             "listen": "127.0.0.1", "port": XRAY_API_PORT, "protocol": "dokodemo-door",
             "settings": {"address": "127.0.0.1"}, "tag": "api"}],
-        "outbounds": [{"protocol": "freedom"}],
+        # UseIP: freedom резолвит домен (из sniffing) через указанный DNS (AdGuard) и применяет фильтр
+        "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}],
         "routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]},
     }
 
@@ -2215,6 +2220,8 @@ def install_xray():
                       "-v", XRAY_DIR + ":/etc/xray", XRAY_IMAGE], timeout=120)
     if rc != 0:
         return False, "не удалось запустить контейнер: " + err.strip()[:200]
+    # в сеть AdGuard — чтобы XRay мог резолвить через него (блокировка рекламы)
+    run(["docker", "network", "connect", "amnezia-dns-net", XRAY_CONTAINER], timeout=30)
     run(["ufw", "allow", "%d/tcp" % c.get("port", 443)], timeout=30)
     time.sleep(2)
     if not container_state(XRAY_CONTAINER)[0]:
@@ -5059,11 +5066,12 @@ def main():
                 log("xray auto-recreated:" if ok else "xray auto-recreate failed:", msg)
             else:
                 with open(XRAY_CONF, encoding="utf-8") as f:
-                    need = '"api"' not in f.read()
-                if need:   # миграция: включить статистику XRay в старых конфигах
+                    conf_txt = f.read()
+                if '"api"' not in conf_txt or '"dns"' not in conf_txt:   # миграция: статистика + DNS в AdGuard
+                    run(["docker", "network", "connect", "amnezia-dns-net", XRAY_CONTAINER], timeout=30)
                     xray_write_config()
                     xray_restart()
-                    log("xray config migrated to stats-enabled")
+                    log("xray config migrated (stats + AdGuard DNS)")
         except Exception:
             log("xray startup:", traceback.format_exc())
     offset = None

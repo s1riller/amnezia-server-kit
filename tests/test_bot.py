@@ -383,6 +383,8 @@ class XrayTest(FakeAwg):
         self.assertIn("stats", conf)
         self.assertEqual(conf["api"]["services"], ["StatsService"])
         self.assertTrue(conf["policy"]["levels"]["0"]["statsUserUplink"])
+        self.assertEqual(conf["dns"]["servers"][0], bot.ADGUARD_IP)      # DNS в AdGuard (блок рекламы)
+        self.assertEqual(conf["outbounds"][0]["settings"]["domainStrategy"], "UseIP")
         vless = conf["inbounds"][0]
         self.assertEqual(vless["settings"]["clients"][0]["email"], "AAAA")
         api_in = [i for i in conf["inbounds"] if i.get("tag") == "api"]
