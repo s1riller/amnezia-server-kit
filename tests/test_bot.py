@@ -1009,6 +1009,17 @@ class XrayAccountTest(unittest.TestCase):
         self.assertEqual((traffic["PX"]["rx"], traffic["PX"]["tx"]), (60, 320))
 
 
+class RollbackTest(unittest.TestCase):
+    def tearDown(self):
+        bot.CFG.pop("rollback_to", None)
+
+    def test_rollback_target(self):
+        bot.CFG.pop("rollback_to", None)
+        self.assertEqual(bot.rollback_target(), bot.ROLLBACK_DEFAULT)
+        bot.CFG["rollback_to"] = "v1.3.1"
+        self.assertEqual(bot.rollback_target(), "1.3.1")   # 'v' срезается
+
+
 class OnboardingTest(unittest.TestCase):
     def test_links_official(self):
         t = bot.onboarding_text()

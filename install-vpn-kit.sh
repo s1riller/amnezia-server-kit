@@ -1760,6 +1760,10 @@ def do_update(chat):
     tmp = "/tmp/vpn-kit-update.sh"
     with open(tmp, "wb") as f:
         f.write(script)
+    cur = kit_option("KIT_VERSION", "")           # куда откатываться, если новая версия сломается
+    if cur:
+        CFG["rollback_to"] = cur
+        save_cfg()
     ver = CFG.get("update_available") or "?"
     with open(UPDATE_SENTINEL, "w", encoding="utf-8") as f:
         f.write(ver)
@@ -1770,6 +1774,42 @@ def do_update(chat):
     if rc != 0:
         os.remove(UPDATE_SENTINEL)
         send(chat, "❌ Не удалось запустить обновление: %s" % e(err.strip()), [BACK])
+
+
+ROLLBACK_DEFAULT = "1.3.1"   # последняя стабильная до v1.4
+
+
+def rollback_target():
+    return (CFG.get("rollback_to") or ROLLBACK_DEFAULT).lstrip("v")
+
+
+def do_rollback(chat):
+    """Переустановить предыдущую версию набора (откат). Клиенты, ключи и подключения сохраняются —
+    меняется только код бота/скриптов."""
+    import hashlib
+    target = rollback_target()
+    url = "https://github.com/%s/releases/download/v%s/install-vpn-kit.sh" % (REPO, target)
+    send(chat, "⏳ Скачиваю установщик версии %s для отката…" % e(target))
+    try:
+        script = http_bytes(url)
+        want = http_bytes(url + ".sha256").decode().split()[0]
+    except Exception as ex:
+        send(chat, "❌ Не удалось скачать версию %s: %s" % (e(target), e(str(ex))), [BACK])
+        return
+    if hashlib.sha256(script).hexdigest() != want:
+        send(chat, "❌ Контрольная сумма не совпала — откат отменён.", [BACK])
+        return
+    tmp = "/tmp/vpn-kit-rollback.sh"
+    with open(tmp, "wb") as f:
+        f.write(script)
+    with open(UPDATE_SENTINEL, "w", encoding="utf-8") as f:
+        f.write(target)
+    send(chat, "✅ Откатываю набор до <b>%s</b>. Клиенты, ключи и все подключения сохранятся "
+               "(конфиги на устройствах продолжат работать). Бот перезапустится." % e(target))
+    rc, _, err = run(["systemd-run", "--unit=vpn-kit-rollback", "--collect", "bash", tmp])
+    if rc != 0:
+        os.remove(UPDATE_SENTINEL)
+        send(chat, "❌ Не удалось запустить откат: %s" % e(err.strip()), [BACK])
 
 
 def delete_client(pub):
@@ -3971,6 +4011,7 @@ def view_service():
           [btn("🌐 Сеть (связность, IPv6)", "net"), btn("🖥 Серверы", "servers")],
           [btn("🧩 Интерфейсы и адреса", "ifaces")],
           [btn("⬆️ Обновить набор" if nv else "⬆️ Проверить обновления", "update")],
+          [btn("↩️ Откатить набор (до %s)" % rollback_target(), "rollback")],
           [btn("📈 Отчёт: %s" % REPORT_LABELS[mode], "reptgl")],
           [btn("🔄 Перезапустить VPN", "ask:rvpn")],
           [btn("🔄 Перезапустить AdGuard", "ask:rag")],
@@ -5141,6 +5182,17 @@ def handle_callback(cq):
                       [[btn("⬆️ Обновить сейчас", "doupd"), btn("❌ Отмена", "service")]]))
         elif data == "doupd":
             do_update(chat)
+        elif data == "rollback":
+            rb = rollback_target()
+            show(("↩️ Откатить набор до <b>%s</b> (текущая %s)?\n\n"
+                  "Вернётся предыдущая версия бота и скриптов. <b>Клиенты, ключи и все подключения "
+                  "сохранятся</b> — конфиги на устройствах продолжат работать.\n"
+                  "⚠️ Возможности, которых не было в %s (напр. XRay), в старом боте будут недоступны для "
+                  "управления, но уже выданные подключения продолжат работать." % (
+                      e(rb), e(kit_option("KIT_VERSION", "?")), e(rb)),
+                  [[btn("✅ Да, откатить", "dorollback"), btn("❌ Отмена", "service")]]))
+        elif data == "dorollback":
+            do_rollback(chat)
         elif data.startswith("ask:"):
             act = data[4:]
             back = "adguard" if act == "rag" else "service"
