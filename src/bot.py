@@ -2918,7 +2918,6 @@ def view_client(pub):
     if off == "limit":
         kb.append([btn("♻️ Сбросить лимит", "clrst:" + pub)])
     if proto == "xray":
-        kb.append([btn("🔍 Запросы XRay", "cxq:" + pub)])
         kb.append([btn("🧅 XRay-ссылка + QR", "cxray:" + pub)])
         if sub_enabled():
             kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
@@ -2930,6 +2929,8 @@ def view_client(pub):
                 kb.append([btn("🧅 Дать XRay (запасной вход)", "cxray:" + pub)])
         if sub_enabled() and cd.get("xray_uuid"):
             kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
+    if cd.get("xray_uuid"):   # история назначений XRay — у любого клиента с XRay (в т.ч. гибрида)
+        kb.append([btn("🔍 Запросы XRay", "cxq:" + pub)])
     toggle = btn("✅ Включить" if blocked else "⛔ Отключить", ("cunb:" if blocked else "cblk:") + pub)
     kb.append([btn("🔑 Новый ключ", "crk:" + pub), toggle] if proto == "awg" else [toggle])
     kb.append([btn("🗑 Удалить", "cdel:" + pub)])
