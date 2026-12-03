@@ -588,6 +588,8 @@ AWG_IF = "awg0"
 CLIENT_DNS = "1.1.1.1, 1.0.0.1"   # всё равно перенаправляется в AdGuard на сервере
 CLIENT_MTU = "1376"
 ONLINE_SEC = 180                   # «онлайн», если рукопожатие было не раньше N секунд назад
+XRAY_ONLINE_SEC = 120              # окно «онлайн» для XRay короче: нет постоянного туннеля,
+                                   # сигнал — свежий трафик, поэтому состояние чуть запаздывает
 REPORT_HOUR = 9                    # час отправки регулярного отчёта (время сервера)
 
 ADGUARD_CONTAINER = "adguardhome"
@@ -1116,6 +1118,13 @@ def get_clients():
                         "created": cd.get("created", ""), "hs": int(_xray_active.get(key, 0)),
                         "rx": 0, "tx": 0, "endpoint": "(none)", "proto": "xray", "has_conf": False})
     return sorted(res, key=lambda c: c["ip_sort"])
+
+
+def is_online(c, now=None):
+    """Онлайн ли клиент: для XRay окно короче (нет рукопожатий, как у WireGuard)."""
+    now = now or time.time()
+    win = XRAY_ONLINE_SEC if c.get("proto") == "xray" else ONLINE_SEC
+    return bool(c.get("hs")) and now - c["hs"] < win
 
 
 def backup_awg():
@@ -2148,7 +2157,7 @@ def build_report():
                  dur(uptime), 100.0 * (total - avail) / total, 100.0 * disk.used / disk.total)]
     try:
         cl = get_clients()
-        online = sum(1 for c in cl if c["hs"] and time.time() - c["hs"] < ONLINE_SEC)
+        online = sum(1 for c in cl if is_online(c))
         blocked = sum(1 for c in cl if is_blocked(c["pub"]))
         lines.append("👥 Клиентов: %d (онлайн %d, отключены %d)" % (len(cl), online, blocked))
         tr = load_traffic()
@@ -2207,7 +2216,7 @@ def view_status():
     if awg_run:
         try:
             cl = get_clients()
-            online = sum(1 for c in cl if c["hs"] and time.time() - c["hs"] < ONLINE_SEC)
+            online = sum(1 for c in cl if is_online(c))
             lines.append("👥 Клиентов: %d, онлайн: %d" % (len(cl), online))
         except Exception as ex:
             lines.append("👥 Клиенты: ошибка (%s)" % e(str(ex)))
@@ -2248,7 +2257,7 @@ def view_vpncheck():
     eg = server_egress_ok()
     cl = get_clients()
     now = time.time()
-    online = sum(1 for c in cl if c["hs"] and now - c["hs"] < ONLINE_SEC)
+    online = sum(1 for c in cl if is_online(c, now))
     active = sum(1 for c in cl if c["hs"] and now - c["hs"] < BLOCK_HS_RECENT)
     lines = ["<b>🩺 Проверка доступности VPN</b>",
              "%s Выход сервера в интернет" % ok_icon(eg),
@@ -3290,7 +3299,7 @@ def client_matches(c, q, mode, now, soon_date):
     if q and q.lower() not in c["name"].lower() and q not in c["ip"]:
         return False
     if mode == "online":
-        return bool(c["hs"]) and now - c["hs"] < ONLINE_SEC
+        return is_online(c, now)
     if mode == "off":
         return is_blocked(c["pub"])
     if mode == "soon":
@@ -3314,7 +3323,7 @@ def view_clients(chat=None):
     kb = []
     shown = 0
     for c in cl:
-        online = c["hs"] and now - c["hs"] < ONLINE_SEC
+        online = is_online(c, now)
         dot = "⛔" if is_blocked(c["pub"]) else "🟢" if online else "⚪️"
         if sum(len(x) for x in lines) < 3300:
             lines.append("%s <b>%s</b> · %s · %s · ⬇️%s ⬆️%s" % (
@@ -3381,8 +3390,11 @@ def view_client(pub):
             st = xray_stats().get(xray_email(pub))
             if st and (st["up"] or st["down"]):
                 lines.append("🧅 XRay трафик: ↓ %s ↑ %s" % (hb(st["down"]), hb(st["up"])))
-            if _xray_active.get(pub) and time.time() - _xray_active[pub] < ONLINE_SEC:
-                lines.append("🟢 Активен по XRay сейчас")
+            xr = _xray_active.get(pub, 0)
+            if xr and time.time() - xr < XRAY_ONLINE_SEC:
+                lines.append("🟢 XRay: активность %s" % ago(xr))
+            elif xr:
+                lines.append("🧅 XRay: последняя активность %s" % ago(xr))
         except Exception:
             pass
     kb = []
