@@ -1168,6 +1168,16 @@ def client_mtu():
     return str(CFG.get("client_mtu") or CLIENT_MTU)
 
 
+def awg_endpoint_ip():
+    """IP, который попадает в Endpoint клиентских конфигов AmneziaWG (или внешний IP сервера)."""
+    return (CFG.get("awg_ip") or "").strip() or server_ip()
+
+
+def xray_ip():
+    """IP, который попадает в vless://-ссылки XRay (или внешний IP сервера)."""
+    return (CFG.get("xray_ip") or "").strip() or server_ip()
+
+
 def build_client_conf(priv, ip, iface_items, spub, psk):
     iface = dict(iface_items)
     skip = {"PrivateKey", "Address", "ListenPort", "MTU", "DNS", "PreUp", "PostUp", "PreDown",
@@ -1177,7 +1187,7 @@ def build_client_conf(priv, ip, iface_items, spub, psk):
     lines += ["%s = %s" % (k, v) for k, v in iface_items if k not in skip]
     lines += ["", "[Peer]", "PublicKey = " + spub, "PresharedKey = " + psk,
               "AllowedIPs = " + client_allowed_ips(),
-              "Endpoint = %s:%s" % (server_ip(), iface.get("ListenPort")),
+              "Endpoint = %s:%s" % (awg_endpoint_ip(), iface.get("ListenPort")),
               "PersistentKeepalive = 25", ""]
     return "\n".join(lines)
 
@@ -1762,6 +1772,17 @@ def list_ifaces():
         up = it.get("operstate") == "UP" or "UP" in it.get("flags", [])
         res.append({"name": name, "up": up, "v4": v4, "global_v4": gv4, "v6": v6})
     return res
+
+
+def public_ips():
+    """Публичные (global scope) IPv4 сервера, без повторов, в стабильном порядке."""
+    seen, out = set(), []
+    for it in list_ifaces():
+        for ip in it["global_v4"]:
+            if ip not in seen:
+                seen.add(ip)
+                out.append(ip)
+    return out
 
 
 # ---------- история нагрузки и текстовые графики ----------
@@ -2395,6 +2416,17 @@ def reissue_mtu():
     return _reissue_configs(lambda t: _set_conf_param(t, "MTU", client_mtu()))
 
 
+def _set_endpoint_ip(text, ip):
+    """Заменить IP в строке Endpoint (порт сохранить)."""
+    return re.sub(r"(?mi)^(\s*Endpoint\s*=\s*)[^:\s]+(:\d+.*)$",
+                  lambda m: m.group(1) + ip + m.group(2), text)
+
+
+def reissue_awg_endpoint():
+    """Переписать Endpoint-IP в конфигах AmneziaWG под awg_endpoint_ip() и разослать."""
+    return _reissue_configs(lambda t: _set_endpoint_ip(t, awg_endpoint_ip()))
+
+
 def do_rotate_obfs(chat):
     send(chat, "⏳ Меняю маскировку (H1–H4) и перезапускаю VPN (~10 c, клиенты переподключатся)…")
     newvals = gen_headers()
@@ -2537,7 +2569,7 @@ def vless_url(pub):
     name = urllib.parse.quote((cl["name"] if cl else "xray")[:40])
     return ("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=reality"
             "&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s"
-            % (uid, server_ip(), c.get("port", 443), urllib.parse.quote(xray_sni()),
+            % (uid, xray_ip(), c.get("port", 443), urllib.parse.quote(xray_sni()),
                c.get("pubkey", ""), c.get("sid", ""), name))
 
 
@@ -2963,6 +2995,56 @@ def server_register(name, host, port, user, password):
     return True, info
 
 
+def view_proto_ip():
+    ips = public_ips()
+    awg = (CFG.get("awg_ip") or "").strip()
+    xr = (CFG.get("xray_ip") or "").strip()
+    try:
+        auto = server_ip()
+    except Exception:
+        auto = "?"
+    lines = ["<b>🔀 Протоколы по адресам</b>",
+             "Разводит протоколы по разным публичным IP: клиентам выдаются ссылки с выбранным адресом.",
+             "",
+             "AmneziaWG → <code>%s</code>" % e(awg or ("авто (%s)" % auto)),
+             "XRay → <code>%s</code>" % e(xr or ("авто (%s)" % auto))]
+    if len(ips) < 2:
+        lines.append("\n⚠️ На сервере найден только один публичный IPv4 — разводить не по чему. "
+                     "Список: <code>%s</code>" % e(", ".join(ips) or "—"))
+    lines.append("\nℹ️ Сервисы по-прежнему слушают на всех адресах; это направляет клиентов на нужный IP. "
+                 "Если IP с одним протоколом заблокируют, второй протокол на другом IP не пострадает.")
+    kb = [[btn("📡 AmneziaWG: адрес", "pip:awg")],
+          [btn("🧅 XRay: адрес", "pip:xray")],
+          [btn("⬅️ Интерфейсы", "ifaces")]]
+    return "\n".join(lines), kb
+
+
+def view_proto_pick(proto):
+    ips = public_ips()
+    title = "AmneziaWG" if proto == "awg" else "XRay"
+    kb = [[btn("🔁 Авто (внешний IP)", "pipset:%s:-" % proto)]]
+    for ip in ips:
+        kb.append([btn(ip, "pipset:%s:%s" % (proto, ip))])
+    kb.append([btn("⬅️ Назад", "proto")])
+    return ("🔀 Выберите публичный IP для <b>%s</b>:" % title, kb)
+
+
+def do_proto_ip_set(chat, proto, ip):
+    key = "awg_ip" if proto == "awg" else "xray_ip"
+    if ip == "-":
+        CFG.pop(key, None)
+    else:
+        CFG[key] = ip
+    save_cfg()
+    if proto == "awg":
+        send(chat, "⏳ Обновляю Endpoint в конфигах AmneziaWG и рассылаю клиентам с кабинетом…")
+        _reissue_report(chat, *reissue_awg_endpoint())
+    else:
+        send(chat, "✅ XRay теперь выдаётся с адресом <code>%s</code>. Перевыдайте XRay-ссылки/подписки "
+                   "клиентам (в карточке), старые со старым адресом перестанут подключаться."
+                   % e(xray_ip()), [[btn("⬅️ Протоколы", "proto")]])
+
+
 def view_ifaces():
     ifs = list_ifaces()
     wan = wan_iface()
@@ -2983,9 +3065,10 @@ def view_ifaces():
         lines.append("Не удалось получить список интерфейсов.")
     lines += ["", "Внешний IP (egress): <code>%s</code>" % e(myip),
               "Публичных IPv4 на сервере: <b>%d</b>" % len(set(pub))]
-    lines.append("\nСейчас VPN-протоколы слушают на всех адресах (0.0.0.0). Запуск отдельного протокола "
-                 "на каждый IP — отдельная крупная функция (мульти-эндпоинт), её делаем следующим шагом.")
-    return "\n".join(lines), [[btn("🔄 Обновить", "ifaces")], [btn("⬅️ Сервис", "service")]]
+    lines.append("\nМожно развести протоколы по разным публичным IP — кнопка ниже.")
+    kb = [[btn("🔀 Протоколы по адресам", "proto")],
+          [btn("🔄 Обновить", "ifaces")], [btn("⬅️ Сервис", "service")]]
+    return "\n".join(lines), kb
 
 
 def view_servers():
@@ -4399,6 +4482,13 @@ def handle_callback(cq):
             give_sub(chat, pub)
         elif data == "ifaces":
             show(view_ifaces())
+        elif data == "proto":
+            show(view_proto_ip())
+        elif data.startswith("pip:"):
+            show(view_proto_pick(data[4:]))
+        elif data.startswith("pipset:"):
+            _, proto, ip = data.split(":", 2)
+            do_proto_ip_set(chat, proto, ip)
         elif data == "servers":
             show(view_servers())
         elif data == "srvadd":

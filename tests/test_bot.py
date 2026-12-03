@@ -797,6 +797,38 @@ class IfaceTest(unittest.TestCase):
         self.assertTrue(eth["up"])
 
 
+class ProtoIpTest(unittest.TestCase):
+    def tearDown(self):
+        for k in ("awg_ip", "xray_ip"):
+            bot.CFG.pop(k, None)
+
+    def test_public_ips(self):
+        orig = bot.run
+        bot.run = lambda cmd, **k: (0, IfaceTest.SAMPLE, "") if cmd[:2] == ["ip", "-j"] else (0, "", "")
+        try:
+            self.assertEqual(bot.public_ips(), ["203.0.113.5", "203.0.113.6"])
+        finally:
+            bot.run = orig
+
+    def test_endpoint_ip_override(self):
+        orig = bot.server_ip
+        bot.server_ip = lambda: "1.1.1.1"
+        try:
+            self.assertEqual(bot.awg_endpoint_ip(), "1.1.1.1")     # авто
+            bot.CFG["awg_ip"] = "203.0.113.6"
+            self.assertEqual(bot.awg_endpoint_ip(), "203.0.113.6")
+            bot.CFG["xray_ip"] = "203.0.113.7"
+            self.assertEqual(bot.xray_ip(), "203.0.113.7")
+        finally:
+            bot.server_ip = orig
+
+    def test_set_endpoint_ip(self):
+        text = "[Peer]\nEndpoint = 203.0.113.5:51820\nPersistentKeepalive = 25\n"
+        out = bot._set_endpoint_ip(text, "203.0.113.6")
+        self.assertIn("Endpoint = 203.0.113.6:51820", out)
+        self.assertNotIn("203.0.113.5", out)
+
+
 class MultiServerTest(unittest.TestCase):
     def tearDown(self):
         bot.CFG.pop("servers", None)
