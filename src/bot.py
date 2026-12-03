@@ -2117,8 +2117,9 @@ def xray_build_config():
             "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}}, {
             "listen": "127.0.0.1", "port": XRAY_API_PORT, "protocol": "dokodemo-door",
             "settings": {"address": "127.0.0.1"}, "tag": "api"}],
-        # UseIP: freedom резолвит домен (из sniffing) через указанный DNS (AdGuard) и применяет фильтр
-        "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}],
+        # UseIPv4: freedom резолвит домен (из sniffing) через AdGuard и применяет фильтр; только IPv4,
+        # чтобы на IPv4-only сервере не было «чёрной дыры» IPv6
+        "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}],
         "routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]},
     }
 
