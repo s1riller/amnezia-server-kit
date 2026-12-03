@@ -401,6 +401,29 @@ class SubTest(FakeAwg):
         self.assertIn("total=%d" % (10 * bot.GB), headers["Subscription-Userinfo"])
         self.assertIn("Profile-Title", headers)
 
+    def test_client_app_label(self):
+        self.assertEqual(bot.client_app_label("Happ/1.2.3 (iPhone)"), "Happ")
+        self.assertEqual(bot.client_app_label("v2rayNG/1.8.5"), "v2rayNG")
+        self.assertEqual(bot.client_app_label("Hiddify/2.0"), "Hiddify")
+        self.assertEqual(bot.client_app_label(""), "неизвестно")
+
+    def test_sub_record_fetch(self):
+        bot.sub_record_fetch("AAAA", "Happ/1.0")
+        seen = bot.cdata("AAAA").get("sub_seen")
+        self.assertEqual(seen["app"], "Happ")
+        self.assertGreater(seen["ts"], 0)
+
+    def test_view_connect_lists_methods(self):
+        c = bot.create_client("Тест")
+        bot.set_cdata(c["pub"], owner=555, xray_uuid="u")
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PB", "sid": "sid", "port": 443}
+        bot.CFG["sub_enabled"] = True
+        _, kb = bot.view_connect(555)
+        cbs = [b["callback_data"] for row in kb for b in row]
+        self.assertIn("myconf", cbs)
+        self.assertIn("myxray", cbs)
+        self.assertIn("mysub", cbs)
+
 
 class CanaryTest(FakeAwg):
     def setUp(self):

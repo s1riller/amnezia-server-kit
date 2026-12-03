@@ -2039,12 +2039,17 @@ def vless_url(pub):
                c.get("pubkey", ""), c.get("sid", ""), name))
 
 
-def give_xray(chat, pub):
-    c = find_client(pub)
+def ensure_xray(pub):
+    """Выдать клиенту XRay (создать uuid и перезаписать конфиг XRay), если ещё не выдан."""
     if not cdata(pub).get("xray_uuid"):
         set_cdata(pub, xray_uuid=str(uuid.uuid4()))
         xray_write_config()
         xray_restart()
+
+
+def give_xray(chat, pub):
+    c = find_client(pub)
+    ensure_xray(pub)
     url = vless_url(pub)
     send(chat, "🧅 <b>XRay (VLESS Reality)</b> для <b>%s</b> — запасной вход, если AmneziaWG заблокируют.\n"
                "Импортируйте в v2rayNG / NekoBox / Hiddify по ссылке или QR:\n<code>%s</code>" % (e(c["name"] if c else "?"), e(url)))
@@ -2135,6 +2140,26 @@ def sub_payload(pub):
     return body, headers
 
 
+# Определение клиентского приложения по User-Agent запроса подписки
+SUB_CLIENTS = [("happ", "Happ"), ("hiddify", "Hiddify"), ("v2rayng", "v2rayNG"),
+               ("nekobox", "NekoBox"), ("nekoray", "NekoRay"), ("streisand", "Streisand"),
+               ("shadowrocket", "Shadowrocket"), ("sing-box", "sing-box"), ("clash", "Clash"),
+               ("foxray", "FoXray"), ("v2box", "V2Box")]
+
+
+def client_app_label(ua):
+    u = (ua or "").lower()
+    for key, name in SUB_CLIENTS:
+        if key in u:
+            return name
+    return ((ua or "").strip() or "неизвестно")[:40]
+
+
+def sub_record_fetch(pub, ua):
+    """Запомнить, что подписку клиента загрузили (каким приложением и когда) — детект Happ и т.п."""
+    set_cdata(pub, sub_seen={"ts": int(time.time()), "app": client_app_label(ua)})
+
+
 class _SubHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2169,6 +2194,10 @@ class _SubHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            try:
+                sub_record_fetch(pub, self.headers.get("User-Agent", ""))
+            except Exception:
+                pass
         except Exception:
             log("sub handler:", traceback.format_exc())
             try:
@@ -2657,6 +2686,9 @@ def view_client(pub):
              "Откуда: <code>%s</code>" % e(ep.rsplit(":", 1)[0]) if ep and ep != "(none)" else "Откуда: —",
              traf, srok,
              "Ключ: <code>%s</code>" % e(c["pub"])]
+    seen = cd.get("sub_seen")
+    if seen:
+        lines.append("🔗 Подписка: загружена %s, %s" % (e(seen.get("app", "?")), ago(seen.get("ts"))))
     kb = []
     try:
         agc = ag_client_by_ip(c["ip"])
@@ -3219,14 +3251,40 @@ def view_cabinet(uid):
         lines.append("🔁 Подписка активна, следующее списание ~%s" % until)
     elif sub and sub.get("canceled"):
         lines.append("🔁 Подписка отменена — автосписаний больше не будет.")
-    kb = []
-    if c["has_conf"]:
-        kb.append([btn("📄 Моя конфигурация + QR", "myconf")])
+    seen = cd.get("sub_seen")
+    if seen:
+        lines.append("🔗 Подписка загружена (%s), %s" % (e(seen.get("app", "?")), ago(seen.get("ts"))))
+    kb = [[btn("🔌 Способ подключения", "connect")]]
     if tariffs_enabled():
         kb.append([btn("💳 Купить / продлить", "buy")])
     if sub and not sub.get("canceled"):
         kb.append([btn("✖️ Отменить подписку", "subask")])
     kb.append([btn("❓ Как подключить", "howto"), btn("🔄 Обновить", "my")])
+    return "\n".join(lines), kb
+
+
+def view_connect(uid):
+    c = client_owned_by(uid)
+    if not c:
+        return view_cabinet(uid)
+    lines = ["<b>🔌 Способ подключения</b>",
+             "Выберите протокол. Можно пользоваться несколькими одновременно — если один заблокируют, "
+             "переключитесь на другой."]
+    kb = []
+    if c["has_conf"]:
+        lines.append("\n• <b>AmneziaWG</b> — основной протокол (приложение AmneziaVPN).")
+        kb.append([btn("📄 AmneziaWG: конфиг + QR", "myconf")])
+    if xray_installed():
+        lines.append("• <b>XRay (VLESS Reality)</b> — запасной вход, стойкий к DPI "
+                     "(v2rayNG / NekoBox / Hiddify / Happ).")
+        kb.append([btn("🧅 XRay (VLESS): ссылка + QR", "myxray")])
+    if sub_enabled() and xray_installed():
+        lines.append("• <b>Happ-подписка</b> — авто-обновляемая ссылка для приложения Happ "
+                     "(показывает срок и остаток трафика).")
+        kb.append([btn("🔗 Happ-подписка", "mysub")])
+    if len(kb) == 0:
+        lines.append("\nПока доступен только базовый конфиг — обратитесь к администратору.")
+    kb.append([btn("❓ Как подключить", "howto"), btn("⬅️ Назад", "my")])
     return "\n".join(lines), kb
 
 
@@ -3586,6 +3644,8 @@ def handle_callback(cq):
                 show(view_cabinet(uid))
             elif data == "umenu":
                 show(view_cabinet(uid))
+            elif data == "connect":
+                show(view_connect(uid))
             elif data == "myconf":
                 c = client_owned_by(uid)
                 if c and os.path.exists(conf_path(c["pub"])):
@@ -3593,6 +3653,19 @@ def handle_callback(cq):
                         send_client_conf(uid, c["name"], c["ip"], f.read())
                 else:
                     send(uid, "Конфигурация недоступна, обратитесь к администратору.")
+            elif data == "myxray":
+                c = client_owned_by(uid)
+                if c and xray_installed():
+                    give_xray(uid, c["pub"])
+                else:
+                    send(uid, "XRay сейчас недоступен. Обратитесь к администратору.")
+            elif data == "mysub":
+                c = client_owned_by(uid)
+                if c and sub_enabled() and xray_installed():
+                    ensure_xray(c["pub"])   # подписка несёт VLESS — нужен XRay у клиента
+                    give_sub(uid, c["pub"])
+                else:
+                    send(uid, "Подписка сейчас недоступна. Обратитесь к администратору.")
             elif data == "buy":
                 show(view_buy(uid))
             elif data == "subask":
