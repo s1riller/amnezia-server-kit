@@ -666,6 +666,15 @@ def create_xray_client(name):
     return uid
 
 
+def rekey_xray(pub):
+    """Новый UUID XRay-клиенту (старая vless://-ссылка и подписка перестают работать; имя/срок/лимит/статистика сохраняются)."""
+    new = str(uuid.uuid4())
+    set_cdata(pub, xray_uuid=new)
+    xray_write_config()
+    xray_restart()
+    return new
+
+
 def gen_keys():
     rc, priv, err = dexec("awg", "genkey")
     priv = priv.strip()
@@ -1063,7 +1072,8 @@ REPO = "s1riller/amnezia-server-kit"
 INSTALLER_URL = "https://github.com/%s/releases/latest/download/install-vpn-kit.sh" % REPO
 UPDATE_SENTINEL = os.path.join(DATA_DIR, "updated-to")   # версия, о которой нужно сообщить после перезапуска
 # что кладём в бэкап (пути относительно /, только существующие)
-BACKUP_PATHS = ["etc/vpn-bot", "etc/vpn-kit", "var/lib/vpn-bot", "opt/adguardhome/conf", "root/adguard-admin.txt"]
+BACKUP_PATHS = ["etc/vpn-bot", "etc/vpn-kit", "var/lib/vpn-bot", "opt/adguardhome/conf",
+                "root/adguard-admin.txt", "etc/xray"]
 
 
 def kit_option(key, default=""):
@@ -2167,6 +2177,21 @@ def xray_requests(pub, tail=4000, limit=25):
     return list(counts.items())[::-1][:limit]
 
 
+def xray_src_ips(pub, tail=1500):
+    """IP-адреса, с которых подключался XRay-клиент (из логов). -> (последний_ip, множество_ip)."""
+    rc, out, err = run(["docker", "logs", "--tail", str(tail), XRAY_CONTAINER], timeout=20)
+    marker = "email: " + xray_email(pub)
+    last, ips = "", set()
+    for line in (out + err).splitlines():
+        if marker not in line:
+            continue
+        m = re.search(r"from\s+([0-9.]+):\d+\s+accepted", line)
+        if m:
+            last = m.group(1)
+            ips.add(last)
+    return last, ips
+
+
 def xray_restart():
     run(["docker", "restart", XRAY_CONTAINER], timeout=60)
 
@@ -2798,15 +2823,20 @@ def view_clients(chat=None):
            ([("фильтр: %s" % MODE_LABEL[mode])] if mode != "all" else [])
     if filt:
         lines.append("  " + " · ".join(x for x in filt if x))
-    lines += ["🟢 онлайн · ⚪️ нет 3 мин · ⛔ отключён", ""]
+    lines += ["🟢 онлайн · ⚪️ нет 3 мин · ⛔ отключён · 🧅 XRay", ""]
+    tr = load_traffic()
     kb = []
     shown = 0
     for c in cl:
         online = is_online(c, now)
         dot = "⛔" if is_blocked(c["pub"]) else "🟢" if online else "⚪️"
         if sum(len(x) for x in lines) < 3300:
-            lines.append("%s <b>%s</b> · %s · %s · ⬇️%s ⬆️%s" % (
-                dot, e(c["name"]), c["ip"], ago(c["hs"]), hb(c["tx"]), hb(c["rx"])))
+            if c.get("proto") == "xray":
+                lines.append("%s 🧅 <b>%s</b> · XRay · %s · %s/мес" % (
+                    dot, e(c["name"]), ago(c["hs"]), hb(used_bytes(c["pub"], tr))))
+            else:
+                lines.append("%s <b>%s</b> · %s · %s · ⬇️%s ⬆️%s" % (
+                    dot, e(c["name"]), c["ip"], ago(c["hs"]), hb(c["tx"]), hb(c["rx"])))
         if shown < 60:
             kb.append([btn("%s %s" % (dot, c["name"][:40]), "c:" + c["pub"])])
             shown += 1
@@ -2871,6 +2901,7 @@ def view_client(pub):
     srok = ("Срок действия: до %s%s" % (exp, " ⚠️" if is_expired(cd) else "")) if exp else "Срок действия: бессрочно"
     proto = c.get("proto") or "awg"
     lines = ["<b>👤 %s</b>%s" % (e(c["name"]), status)]
+    xr_last_src, xr_ips = "", set()
     if proto == "xray":
         lines.append("Тип: <b>🧅 XRay (VLESS Reality / Happ)</b>")
     else:
@@ -2880,6 +2911,14 @@ def view_client(pub):
     lines.append("Последнее подключение: %s" % ago(c["hs"]))
     if proto == "awg":
         lines.append("Откуда: <code>%s</code>" % e(ep.rsplit(":", 1)[0]) if ep and ep != "(none)" else "Откуда: —")
+    elif cd.get("xray_uuid"):
+        try:
+            xr_last_src, xr_ips = xray_src_ips(pub)
+        except Exception:
+            pass
+        lines.append("Откуда: <code>%s</code>" % e(xr_last_src) if xr_last_src else "Откуда: —")
+        if len(xr_ips) > 1:
+            lines.append("📱 Разных IP за последнее: <b>%d</b> — возможно, несколько устройств" % len(xr_ips))
     lines += [traf, srok, "Ключ: <code>%s</code>" % e(c["pub"])]
     seen = cd.get("sub_seen")
     if seen:
@@ -2932,7 +2971,8 @@ def view_client(pub):
     if cd.get("xray_uuid"):   # история назначений XRay — у любого клиента с XRay (в т.ч. гибрида)
         kb.append([btn("🔍 Запросы XRay", "cxq:" + pub)])
     toggle = btn("✅ Включить" if blocked else "⛔ Отключить", ("cunb:" if blocked else "cblk:") + pub)
-    kb.append([btn("🔑 Новый ключ", "crk:" + pub), toggle] if proto == "awg" else [toggle])
+    kb.append([btn("🔑 Новый ключ", "crk:" + pub), toggle] if proto == "awg"
+              else [btn("🔑 Новый ключ XRay", "crkx:" + pub), toggle])
     kb.append([btn("🗑 Удалить", "cdel:" + pub)])
     kb.append([btn("⬅️ К списку", "clients"), btn("🔄", "c:" + pub)])
     return "\n".join(lines), kb
@@ -3337,13 +3377,13 @@ def client_owned_by(uid):
     return None
 
 
-def add_request(uid, name, username):
+def add_request(uid, name, username, proto="awg"):
     reqs = CFG.setdefault("requests", {})
     r = reqs.get(str(uid))
     now = int(time.time())
     if r and now - r.get("ts", 0) < REQ_REALERT:
         return False   # уже есть свежая заявка — не спамим админов
-    reqs[str(uid)] = {"name": name, "username": username, "ts": now}
+    reqs[str(uid)] = {"name": name, "username": username, "ts": now, "proto": proto}
     save_cfg()
     return True
 
@@ -3378,11 +3418,17 @@ APPROVE_LIMITS = [("∞ Без лимита", 0), ("50 ГБ", 50), ("100 ГБ", 
 
 
 def do_approve(uid, days, gb):
-    """Создать клиента по заявке, привязать к пользователю, выдать конфиг ему в личку."""
+    """Создать клиента по заявке (тип — как выбрал пользователь), привязать к нему, выдать доступ в личку."""
     r = CFG.get("requests", {}).get(str(uid), {})
     name = (r.get("name") or ("user%s" % uid)).strip()[:40]
-    res = create_client(name)
-    pub, ip = res["pub"], res["ip"]
+    proto = r.get("proto", "awg")
+    xray_new = proto == "xray" and xray_installed()
+    if xray_new:
+        pub = create_xray_client(name)
+        ip = "—"
+    else:
+        res = create_client(name)
+        pub, ip = res["pub"], res["ip"]
     kw = {"owner": uid}
     if days:
         kw["expires"] = time.strftime("%Y-%m-%d", time.localtime(time.time() + days * 86400))
@@ -3391,10 +3437,15 @@ def do_approve(uid, days, gb):
     set_cdata(pub, **kw)
     CFG.get("requests", {}).pop(str(uid), None)
     save_cfg()
-    ag_sync()
-    # выдаём конфиг самому пользователю
-    send(uid, "✅ Вам одобрен доступ к VPN. Ниже — конфигурация для подключения.")
-    send_client_conf(uid, name, ip, res["conf"], created=False)
+    if xray_new:
+        send(uid, "✅ Вам одобрен доступ к VPN (XRay). Ниже — ссылка для подключения.")
+        give_xray(uid, pub)
+        if sub_enabled():
+            give_sub(uid, pub)
+    else:
+        ag_sync()
+        send(uid, "✅ Вам одобрен доступ к VPN. Ниже — конфигурация для подключения.")
+        send_client_conf(uid, name, ip, res["conf"], created=False)
     send(uid, *view_cabinet(uid))
     return name, ip
 
@@ -3548,8 +3599,9 @@ def tariffs_enabled():
 SUB_PERIOD = 2592000   # Telegram Stars: период подписки может быть только 30 дней (сек)
 
 
-def send_invoice(chat, t):
+def send_invoice(chat, t, proto=""):
     """Выставить счёт в Telegram Stars (XTR). provider_token для звёзд не нужен.
+    proto — тип подключения для нового клиента (кладётся в payload: buy:<id>:<proto>).
     Для тарифа-подписки (t['sub']) добавляем subscription_period — Telegram будет
     списывать звёзды автоматически раз в 30 дней."""
     if t.get("sub"):
@@ -3558,7 +3610,7 @@ def send_invoice(chat, t):
         desc = "Доступ к VPN: %d дн." % t["days"] + ((", до %d ГБ/мес" % t["gb"]) if t["gb"] else ", без лимита")
     params = {
         "chat_id": chat, "title": t["label"], "description": desc,
-        "payload": "buy:%s" % t["id"], "currency": "XTR",
+        "payload": "buy:%s%s" % (t["id"], (":" + proto) if proto else ""), "currency": "XTR",
         "prices": [{"label": t["label"], "amount": int(t["stars"])}]}
     if t.get("sub"):
         params["subscription_period"] = SUB_PERIOD
@@ -3569,20 +3621,29 @@ def send_invoice(chat, t):
     return r
 
 
-def apply_purchase(uid, t, charge_id=None, stars=None, sub_until=None, renewal=False):
+def apply_purchase(uid, t, charge_id=None, stars=None, sub_until=None, renewal=False, proto="awg"):
     """Выдать/продлить доступ после успешной оплаты (самообслуживание, без одобрения).
-    sub_until — unix-срок подписки (если платёж подписочный); renewal — автосписание (не первое)."""
+    sub_until — unix-срок подписки (если платёж подписочный); renewal — автосписание (не первое);
+    proto — тип для НОВОГО клиента (awg/xray), если у пользователя ещё нет доступа."""
     c = client_owned_by(uid)
     created = False
+    conf = None
+    xray_new = False
     if not c:
-        name = CFG.get("requests", {}).get(str(uid), {}).get("name") or ("user%s" % uid)
-        res = create_client(name.strip()[:40])
-        set_cdata(res["pub"], owner=uid)
+        name = (CFG.get("requests", {}).get(str(uid), {}).get("name") or ("user%s" % uid)).strip()[:40]
+        if proto == "xray" and xray_installed():
+            pubnew = create_xray_client(name)
+            set_cdata(pubnew, owner=uid)
+            xray_new = True
+        else:
+            res = create_client(name)
+            set_cdata(res["pub"], owner=uid)
+            conf = res["conf"]
+            pubnew = res["pub"]
+            ag_sync()
         CFG.get("requests", {}).pop(str(uid), None)
         save_cfg()
-        ag_sync()
-        c = find_client(res["pub"])
-        conf = res["conf"]
+        c = find_client(pubnew)
         created = True
     pub = c["pub"]
     cd = cdata(pub)
@@ -3620,7 +3681,12 @@ def apply_purchase(uid, t, charge_id=None, stars=None, sub_until=None, renewal=F
     msg = "✅ Оплата получена. Доступ активен%s." % tail
     if sub_until:
         msg += "\n🔁 Это подписка — Telegram будет продлевать её раз в 30 дней. Отменить можно в кабинете."
-    if created:
+    if created and xray_new:
+        send(uid, msg + "\nНиже — ваша ссылка для подключения.")
+        give_xray(uid, pub)
+        if sub_enabled():
+            give_sub(uid, pub)
+    elif created:
         send(uid, msg + "\nНиже — ваша конфигурация.")
         send_client_conf(uid, c["name"], c["ip"], conf, created=False)
     else:
@@ -3861,11 +3927,25 @@ def handle_callback(cq):
             if data == "req":
                 if client_owned_by(uid):
                     show(view_cabinet(uid))
+                elif xray_installed():
+                    show(("Какой протокол вам нужен? (у вас будет один тип подключения)", [
+                        [btn("📡 AmneziaWG", "reqp:awg"), btn("🧅 XRay (Happ)", "reqp:xray")],
+                        [btn("⬅️ Назад", "my")]]))
                 else:
                     name = cq["from"].get("first_name") or cq["from"].get("username") or "без имени"
                     if add_request(uid, name, cq["from"].get("username")):
                         notify_request(uid)
                     show(("✅ Заявка отправлена администратору. Я пришлю конфигурацию, как только её одобрят.", None))
+            elif data.startswith("reqp:"):
+                if client_owned_by(uid):
+                    show(view_cabinet(uid))
+                else:
+                    proto = "xray" if data.endswith(":xray") else "awg"
+                    name = cq["from"].get("first_name") or cq["from"].get("username") or "без имени"
+                    if add_request(uid, name, cq["from"].get("username"), proto):
+                        notify_request(uid)
+                    show(("✅ Заявка отправлена администратору (%s). Пришлю доступ, как только одобрят."
+                          % ("XRay" if proto == "xray" else "AmneziaWG"), None))
             elif data == "my":
                 show(view_cabinet(uid))
             elif data == "umenu":
@@ -3904,8 +3984,19 @@ def handle_callback(cq):
                 t = tariff_by_id(data[7:])
                 if not t or not t.get("on", True):
                     show(("Тариф недоступен.", [[btn("⬅️ Назад", "buy")]]))
+                elif client_owned_by(uid) or not xray_installed():
+                    send_invoice(chat, t)          # есть доступ (продление) или только AmneziaWG
                 else:
-                    send_invoice(chat, t)
+                    show(("Протокол для подключения (у вас будет один тип):", [
+                        [btn("📡 AmneziaWG", "buyp:%s:awg" % t["id"]),
+                         btn("🧅 XRay (Happ)", "buyp:%s:xray" % t["id"])], [btn("⬅️ Назад", "buy")]]))
+            elif data.startswith("buyp:"):
+                _, tid, proto = data.split(":")
+                t = tariff_by_id(tid)
+                if not t or not t.get("on", True):
+                    show(("Тариф недоступен.", [[btn("⬅️ Назад", "buy")]]))
+                else:
+                    send_invoice(chat, t, proto)
         except Exception:
             log("user callback %s: %s" % (data, traceback.format_exc()))
         return
@@ -3969,6 +4060,29 @@ def handle_callback(cq):
                 send_client_conf(chat, c["name"], r["ip"], r["conf"])
                 send(chat, "✅ Ключ клиента <b>%s</b> заменён. Старые копии конфига больше не работают." % e(c["name"]))
                 send(chat, *view_client(r["pub"]))
+        elif data.startswith("crkx:"):
+            pub = data[5:]
+            c = find_client(pub)
+            if not c:
+                show(("Клиент не найден.", [[btn("⬅️ К списку", "clients")]]))
+            else:
+                show(("🔑 Выдать клиенту <b>%s</b> новый ключ XRay?\n\nСтарая <code>vless://</code>-ссылка и "
+                      "Happ-подписка перестанут работать — бот пришлёт новые. Имя, срок, лимит и статистика "
+                      "сохранятся." % e(c["name"]),
+                      [[btn("✅ Да, новый ключ", "crkxok:" + pub), btn("❌ Отмена", "c:" + pub)]]))
+        elif data.startswith("crkxok:"):
+            pub = data[6:]
+            c = find_client(pub)
+            if not c:
+                show(("Клиент не найден.", [[btn("⬅️ К списку", "clients")]]))
+            else:
+                wait("Выпускаю новый ключ XRay…")
+                rekey_xray(pub)
+                send(chat, "✅ Новый ключ XRay для <b>%s</b>. Старая ссылка/подписка больше не работают." % e(c["name"]))
+                give_xray(chat, pub)
+                if sub_enabled():
+                    give_sub(chat, pub)
+                send(chat, *view_client(pub))
         elif data.startswith("cblk:"):
             pub = data[5:]
             c = find_client(pub)
@@ -4439,8 +4553,8 @@ def handle_callback(cq):
 
 def handle_precheckout(pcq):
     """Подтвердить предоплату в течение 10 сек, иначе Telegram отменит платёж."""
-    ok = (pcq.get("invoice_payload", "").startswith("buy:")
-          and tariff_by_id(pcq["invoice_payload"][4:]) is not None)
+    pl = pcq.get("invoice_payload", "")
+    ok = pl.startswith("buy:") and tariff_by_id(pl[4:].split(":")[0]) is not None
     params = {"pre_checkout_query_id": pcq["id"], "ok": ok}
     if not ok:
         params["error_message"] = "Тариф больше недоступен. Средства не списаны."
@@ -4449,7 +4563,10 @@ def handle_precheckout(pcq):
 
 def handle_payment(uid, sp):
     """Начислить доступ после успешной оплаты (successful_payment)."""
-    t = tariff_by_id((sp.get("invoice_payload") or "")[4:])
+    payload = (sp.get("invoice_payload") or "")[4:]
+    tid = payload.split(":")[0]
+    proto = payload.split(":")[1] if ":" in payload else "awg"
+    t = tariff_by_id(tid)
     charge = sp.get("telegram_payment_charge_id")
     stars = sp.get("total_amount")
     log("payment:", uid, sp.get("invoice_payload"), stars, charge)
@@ -4461,7 +4578,7 @@ def handle_payment(uid, sp):
     sub_until = sp.get("subscription_expiration_date") if sp.get("is_recurring") else None
     renewal = bool(sp.get("is_recurring")) and not sp.get("is_first_recurring")
     try:
-        apply_purchase(uid, t, charge_id=charge, stars=stars, sub_until=sub_until, renewal=renewal)
+        apply_purchase(uid, t, charge_id=charge, stars=stars, sub_until=sub_until, renewal=renewal, proto=proto)
     except Exception:
         log("apply_purchase:", traceback.format_exc())
         notify_admins("⚠️ Оплата %s⭐ от ID %s прошла, но выдача доступа дала сбой. "
@@ -4933,19 +5050,22 @@ def main():
     threading.Thread(target=share_watch, daemon=True).start()
     if sub_enabled():
         start_sub_server()
-    if xray_installed():   # миграция: включить статистику XRay в конфигах без неё
+    if xray_installed():
         try:
-            with open(XRAY_CONF, encoding="utf-8") as f:
-                need = '"api"' not in f.read()
-        except OSError:
-            need = True
-        if need:
-            try:
-                xray_write_config()
-                xray_restart()
-                log("xray config migrated to stats-enabled")
-            except Exception:
-                log("xray migrate:", traceback.format_exc())
+            if not container_state(XRAY_CONTAINER)[0]:
+                # после миграции/восстановления бэкапа контейнера XRay нет — поднять его
+                # (ключи Reality и UUID клиентов есть в config.json → ссылки остаются валидными)
+                ok, msg = install_xray()
+                log("xray auto-recreated:" if ok else "xray auto-recreate failed:", msg)
+            else:
+                with open(XRAY_CONF, encoding="utf-8") as f:
+                    need = '"api"' not in f.read()
+                if need:   # миграция: включить статистику XRay в старых конфигах
+                    xray_write_config()
+                    xray_restart()
+                    log("xray config migrated to stats-enabled")
+        except Exception:
+            log("xray startup:", traceback.format_exc())
     offset = None
     while True:
         try:

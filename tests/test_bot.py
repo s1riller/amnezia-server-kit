@@ -326,6 +326,18 @@ class PaymentsTest(FakeAwg):
         self.assertIn("отменена", msg)
         self.assertTrue(bot.cdata("AAAA")["sub"]["canceled"])
 
+    def test_purchase_xray_creates_xray_client(self):
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PB", "sid": "sid", "port": 443}
+        for fn in ("xray_write_config", "xray_restart", "give_xray", "give_sub"):
+            self.patch(fn, lambda *a, **k: None)
+        t = {"id": "x", "label": "XR", "stars": 100, "days": 30, "gb": 0, "on": True}
+        bot.apply_purchase(1234, t, charge_id="chx", stars=100, proto="xray")
+        c = bot.client_owned_by(1234)
+        self.assertIsNotNone(c)
+        self.assertEqual(c["proto"], "xray")
+        self.assertEqual(bot.cdata(c["pub"]).get("expires") > bot.today_str(), True)
+        bot.CFG.pop("xray", None)
+
 
 class AutoBackupTest(FakeAwg):
     def setUp(self):
@@ -405,6 +417,16 @@ class XrayTest(FakeAwg):
         bot.CFG["blocked"].remove(key)
         bot.delete_client(key)                                # удаление убирает из реестра
         self.assertIsNone(bot.cdata(key).get("proto"))
+
+    def test_rekey_xray_changes_uuid(self):
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PB", "sid": "sid", "port": 443}
+        self.patch("xray_write_config", lambda: None)
+        self.patch("xray_restart", lambda: None)
+        key = bot.create_xray_client("X")
+        old = bot.cdata(key)["xray_uuid"]
+        new = bot.rekey_xray(key)
+        self.assertNotEqual(new, old)
+        self.assertEqual(bot.cdata(key)["xray_uuid"], new)
 
     def test_xray_requests_parse(self):
         logtext = "\n".join([
