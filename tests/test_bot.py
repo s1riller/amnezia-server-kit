@@ -774,6 +774,29 @@ class LoadGraphTest(unittest.TestCase):
         self.assertIn("собирается", text)
 
 
+class IfaceTest(unittest.TestCase):
+    SAMPLE = ('[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","scope":"host"}]},'
+              '{"ifname":"eth0","operstate":"UP","addr_info":['
+              '{"family":"inet","local":"203.0.113.5","scope":"global"},'
+              '{"family":"inet","local":"203.0.113.6","scope":"global"},'
+              '{"family":"inet6","local":"2001:db8::1","scope":"global"},'
+              '{"family":"inet6","local":"fe80::1","scope":"link"}]}]')
+
+    def test_list_ifaces(self):
+        orig = bot.run
+        bot.run = lambda cmd, **k: (0, self.SAMPLE, "") if cmd[:2] == ["ip", "-j"] else (0, "", "")
+        try:
+            ifs = bot.list_ifaces()
+        finally:
+            bot.run = orig
+        self.assertNotIn("lo", [i["name"] for i in ifs])
+        eth = next(i for i in ifs if i["name"] == "eth0")
+        self.assertEqual(eth["global_v4"], ["203.0.113.5", "203.0.113.6"])
+        self.assertIn("2001:db8::1", eth["v6"])
+        self.assertNotIn("fe80::1", eth["v6"])     # link-local исключён
+        self.assertTrue(eth["up"])
+
+
 class MultiServerTest(unittest.TestCase):
     def tearDown(self):
         bot.CFG.pop("servers", None)

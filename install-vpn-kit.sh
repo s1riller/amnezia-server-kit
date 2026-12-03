@@ -1743,6 +1743,27 @@ def meminfo():
     return m["MemTotal"], m["MemAvailable"]
 
 
+def list_ifaces():
+    """Сетевые интерфейсы с адресами по `ip -j addr`. -> [{name, up, v4, v6, global_v4}] (без lo)."""
+    rc, out, _ = run(["ip", "-j", "addr", "show"], timeout=10)
+    try:
+        data = json.loads(out) if rc == 0 and out.strip() else []
+    except ValueError:
+        data = []
+    res = []
+    for it in data:
+        name = it.get("ifname")
+        if not name or name == "lo":
+            continue
+        ai = it.get("addr_info", [])
+        v4 = [a["local"] for a in ai if a.get("family") == "inet"]
+        gv4 = [a["local"] for a in ai if a.get("family") == "inet" and a.get("scope") == "global"]
+        v6 = [a["local"] for a in ai if a.get("family") == "inet6" and a.get("scope") == "global"]
+        up = it.get("operstate") == "UP" or "UP" in it.get("flags", [])
+        res.append({"name": name, "up": up, "v4": v4, "global_v4": gv4, "v6": v6})
+    return res
+
+
 # ---------- история нагрузки и текстовые графики ----------
 HIST_LEN = 60          # точек истории (monitor тикает раз в минуту → ~1 час)
 _hist = {"cpu": collections.deque(maxlen=HIST_LEN),   # % CPU
@@ -2942,6 +2963,31 @@ def server_register(name, host, port, user, password):
     return True, info
 
 
+def view_ifaces():
+    ifs = list_ifaces()
+    wan = wan_iface()
+    try:
+        myip = server_ip()
+    except Exception:
+        myip = "?"
+    lines = ["<b>🧩 Интерфейсы и адреса</b>"]
+    pub = []
+    for it in ifs:
+        tag = " · WAN" if it["name"] == wan else ""
+        v4 = ", ".join(it["global_v4"] or it["v4"]) or "—"
+        lines.append("%s <b>%s</b>%s: <code>%s</code>" % ("🟢" if it["up"] else "⚪️", e(it["name"]), tag, e(v4)))
+        if it["v6"]:
+            lines.append("   IPv6: <code>%s</code>" % e(", ".join(it["v6"][:3])))
+        pub += it["global_v4"]
+    if not ifs:
+        lines.append("Не удалось получить список интерфейсов.")
+    lines += ["", "Внешний IP (egress): <code>%s</code>" % e(myip),
+              "Публичных IPv4 на сервере: <b>%d</b>" % len(set(pub))]
+    lines.append("\nСейчас VPN-протоколы слушают на всех адресах (0.0.0.0). Запуск отдельного протокола "
+                 "на каждый IP — отдельная крупная функция (мульти-эндпоинт), её делаем следующим шагом.")
+    return "\n".join(lines), [[btn("🔄 Обновить", "ifaces")], [btn("⬅️ Сервис", "service")]]
+
+
 def view_servers():
     lines = ["<b>🖥 Серверы</b>",
              "Управление несколькими VPN-серверами из одного бота по SSH.", "",
@@ -3469,6 +3515,7 @@ def view_service():
           [btn("🩺 Канарейка", "canary"), btn("🕵️ Маскировка", "obfs")],
           [btn("🧅 XRay (запасной протокол)", "xray"), btn("🔗 Подписки (Happ)", "sub")],
           [btn("🌐 Сеть (связность, IPv6)", "net"), btn("🖥 Серверы", "servers")],
+          [btn("🧩 Интерфейсы и адреса", "ifaces")],
           [btn("⬆️ Обновить набор" if nv else "⬆️ Проверить обновления", "update")],
           [btn("📈 Отчёт: %s" % REPORT_LABELS[mode], "reptgl")],
           [btn("🔄 Перезапустить VPN", "ask:rvpn")],
@@ -4350,6 +4397,8 @@ def handle_callback(cq):
             sub_token(pub)   # выдать новый
             send(chat, "🗑 Ссылка-подписка сброшена — старая больше не работает.")
             give_sub(chat, pub)
+        elif data == "ifaces":
+            show(view_ifaces())
         elif data == "servers":
             show(view_servers())
         elif data == "srvadd":
