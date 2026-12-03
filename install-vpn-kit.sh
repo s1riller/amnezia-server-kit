@@ -2594,6 +2594,10 @@ XRAY_DIR = "/etc/xray"
 XRAY_CONF = XRAY_DIR + "/config.json"
 XRAY_IMAGE = "teddysun/xray"
 XRAY_SNI_DEFAULT = "www.microsoft.com"
+XRAY_DNS_PATH = os.path.join(DATA_DIR, "xray_dns.json")   # постоянный per-client лог доменов XRay
+XRAY_DNS_MAX = 400                                        # записей на клиента (кольцевой буфер)
+_xray_dns = None           # {email: [[ts, host], ...]}
+_xray_dns_since = 0        # unix ts последнего инкрементального сбора из access-лога
 
 
 def xray_cfg():
@@ -2734,6 +2738,64 @@ def xray_src_ips(pub, tail=1500):
             last = m.group(1)
             ips.add(last)
     return last, ips
+
+
+def _xray_dns_load():
+    global _xray_dns
+    if _xray_dns is None:
+        try:
+            with open(XRAY_DNS_PATH, encoding="utf-8") as f:
+                _xray_dns = json.load(f)
+            if not isinstance(_xray_dns, dict):
+                _xray_dns = {}
+        except (OSError, ValueError):
+            _xray_dns = {}
+    return _xray_dns
+
+
+def _xray_dns_save():
+    try:
+        with open(XRAY_DNS_PATH + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(_xray_dns, f, ensure_ascii=False)
+        os.chmod(XRAY_DNS_PATH + ".tmp", 0o600)
+        os.replace(XRAY_DNS_PATH + ".tmp", XRAY_DNS_PATH)
+    except OSError:
+        log("xray_dns save failed")
+
+
+def _parse_xray_ts(line):
+    m = re.match(r"(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})", line)
+    if m:
+        try:
+            return int(time.mktime(time.strptime(m.group(1), "%Y/%m/%d %H:%M:%S")))
+        except (ValueError, OverflowError):
+            pass
+    return int(time.time())
+
+
+def harvest_xray_dns():
+    """Инкрементально перенести новые домены из access-лога XRay в постоянный per-client лог.
+    Вызывается из monitor раз в минуту; переживает ротацию docker-логов."""
+    global _xray_dns_since
+    store = _xray_dns_load()
+    since = _xray_dns_since or (int(time.time()) - 300)
+    rc, out, err = run(["docker", "logs", "--since", str(since), XRAY_CONTAINER], timeout=25)
+    if rc not in (0, None):
+        return
+    _xray_dns_since = int(time.time())
+    changed = False
+    for line in (out + err).splitlines():
+        m = re.search(r"accepted\s+\S+?:(.+?):\d+\s+email:\s*(\S+)", line)
+        if not m:
+            continue
+        host, email = m.group(1).strip(), m.group(2).strip()
+        lst = store.setdefault(email, [])
+        lst.append([_parse_xray_ts(line), host])
+        if len(lst) > XRAY_DNS_MAX:
+            del lst[:-XRAY_DNS_MAX]
+        changed = True
+    if changed:
+        _xray_dns_save()
 
 
 def xray_restart():
@@ -3406,23 +3468,32 @@ def find_client(pub):
     return None
 
 
-def view_xray_requests(pub):
+def view_xray_requests(pub, limit=30):
     c = find_client(pub)
     name = c["name"] if c else "?"
+    agg = {}   # host -> [count, last_ts]
     try:
-        items = xray_requests(pub)
+        for ts, host in _xray_dns_load().get(xray_email(pub), []):
+            a = agg.setdefault(host, [0, 0])
+            a[0] += 1
+            a[1] = max(a[1], ts)
     except Exception:
-        log("xray_requests:", traceback.format_exc())
-        items = None
-    lines = ["<b>🔍 Запросы XRay</b> — %s" % e(name), "Куда ходил клиент (из логов XRay):", ""]
-    if items is None:
-        lines.append("Логи XRay недоступны.")
-    elif not items:
-        lines.append("Пока пусто — нет свежих записей в логах контейнера (клиент не ходил или логи обновились).")
+        log("xray_dns read:", traceback.format_exc())
+    lines = ["<b>🔍 Домены XRay</b> — %s" % e(name), "Куда ходил клиент (лог XRay, копится ботом):", ""]
+    if agg:
+        for host, (cnt, ts) in sorted(agg.items(), key=lambda kv: kv[1][1], reverse=True)[:limit]:
+            lines.append("• <code>%s</code> × %d · %s" % (e(host), cnt, ago(ts)))
     else:
-        for host, cnt in items:
-            lines.append("• <code>%s</code> × %d" % (e(host), cnt))
-    lines.append("\n⚠️ Это соединения XRay (хосты назначения), не DNS. Видно, пока записи есть в логах XRay.")
+        try:   # лог ещё не накопился — показать «живьём» из docker logs
+            live = xray_requests(pub)
+            for host, cnt in live:
+                lines.append("• <code>%s</code> × %d" % (e(host), cnt))
+            if not live:
+                lines.append("Пока пусто — клиент ещё не ходил через XRay.")
+        except Exception:
+            lines.append("Лог XRay недоступен.")
+    lines.append("\n⚠️ Это домены назначения (по логам XRay), не DNS-запросы. "
+                 "Per-client DNS через AdGuard для XRay невозможен (общий IP).")
     return "\n".join(lines), [[btn("🔄 Обновить", "cxq:" + pub)], [btn("👤 Клиент", "c:" + pub)]]
 
 
@@ -5385,6 +5456,11 @@ def monitor():
                 flags["mem"] = False
 
             record_load()
+            if xray_installed():
+                try:
+                    harvest_xray_dns()
+                except Exception:
+                    log("harvest_xray_dns:", traceback.format_exc())
             cpu_now = _hist["cpu"][-1] if _hist["cpu"] else 0.0
             cpu_hi = cpu_hi + 1 if cpu_now > 90 else 0   # устойчиво высокий CPU, не разовый всплеск
             if cpu_hi >= 3 and not flags["cpu"]:

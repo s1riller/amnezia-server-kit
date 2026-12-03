@@ -430,6 +430,24 @@ class XrayTest(FakeAwg):
         self.assertNotEqual(new, old)
         self.assertEqual(bot.cdata(key)["xray_uuid"], new)
 
+    def test_harvest_xray_dns(self):
+        self.patch("XRAY_DNS_PATH", os.path.join(self.tmp, "xray_dns.json"))
+        bot._xray_dns = None
+        bot._xray_dns_since = 0
+        logtext = "\n".join([
+            "2026/12/04 05:20:43 from 1.2.3.4:5 accepted tcp:www.google.com:443 email: EEE",
+            "2026/12/04 05:20:44 from 1.2.3.4:6 accepted tcp:ads.example:443 email: EEE"])
+        orig = bot.run
+        bot.run = lambda cmd, **k: (0, logtext, "") if "logs" in cmd else (0, "", "")
+        try:
+            bot.harvest_xray_dns()
+            hosts = [h for ts, h in bot._xray_dns_load().get("EEE", [])]
+        finally:
+            bot.run = orig
+            bot._xray_dns = None
+        self.assertIn("www.google.com", hosts)
+        self.assertIn("ads.example", hosts)
+
     def test_xray_requests_parse(self):
         logtext = "\n".join([
             "2026/12/04 05:20:43 from 94.25.173.84:15674 accepted tcp:www.gstatic.com:443 email: AAAA",
