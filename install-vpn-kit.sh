@@ -21,12 +21,13 @@ AG_IP=172.29.172.253
 OPTIONS_FILE=/etc/vpn-kit/options
 
 TOKEN=""; RU_BLOCK=1; RU_DNS=1; ADGUARD=1; AUTO_REBOOT=1; BOT=1; UNINSTALL=0; YES=0; RESTORE=""; RESTORE_PASS=""
+NO_AWG_INSTALL=0   # по умолчанию: если контейнера AmneziaWG нет — установить его
 
 # Параметры прошлой установки: повторный запуск (обновление) их не сбрасывает
 if [ -r "$OPTIONS_FILE" ]; then
   while IFS='=' read -r k v; do
     case "$k" in
-      RU_BLOCK|RU_DNS|ADGUARD|AUTO_REBOOT|BOT) if [[ "$v" =~ ^[01]$ ]]; then printf -v "$k" '%s' "$v"; fi ;;
+      RU_BLOCK|RU_DNS|ADGUARD|AUTO_REBOOT|BOT|NO_AWG_INSTALL) if [[ "$v" =~ ^[01]$ ]]; then printf -v "$k" '%s' "$v"; fi ;;
     esac
   done < "$OPTIONS_FILE"
 fi
@@ -42,6 +43,8 @@ usage() { cat <<'EOF'
   --no-adguard        не ставить AdGuard Home (свой DNS, фильтрация, детский режим)
   --no-auto-reboot    не перезагружать сервер ночью после обновлений ядра
   --no-bot            не ставить Telegram-бота
+  --no-install-awg    не устанавливать AmneziaWG автоматически, если его нет
+                      (по умолчанию: при отсутствии контейнера набор ставит AmneziaWG сам)
   --uninstall         удалить Amnezia Server Kit (AmneziaWG и клиенты остаются)
   --restore <файл>    восстановить из зашифрованного бэкапа бота (переезд на новый сервер)
   --pass <пароль>     пароль бэкапа для --restore (иначе спросит)
@@ -61,6 +64,8 @@ while [ $# -gt 0 ]; do
     --no-adguard)     ADGUARD=0; shift ;;
     --no-auto-reboot) AUTO_REBOOT=0; shift ;;
     --no-bot)         BOT=0; shift ;;
+    --no-install-awg) NO_AWG_INSTALL=1; shift ;;
+    --install-awg)    NO_AWG_INSTALL=0; shift ;;
     --ru-block)       RU_BLOCK=1; shift ;;
     --ru-dns)         RU_DNS=1; shift ;;
     --adguard)        ADGUARD=1; shift ;;
@@ -5228,13 +5233,126 @@ VPNKIT_EOF_FILE_VPN_BOT_TOKEN
 
 
 # ---------------------------------------------------------------------
+# Установка AmneziaWG «с нуля» — точная реплика серверного развёртывания
+# приложения Amnezia (образ amneziavpn/amneziawg-go, сеть amnezia-dns-net,
+# контейнер amnezia-awg2, ключи и awg0.conf внутри контейнера, NAT в start.sh).
+install_awg() {
+  say "Установка AmneziaWG (контейнер, совместимый с приложением Amnezia)"
+  export DEBIAN_FRONTEND=noninteractive
+  if ! command -v docker >/dev/null; then
+    apt-get -o DPkg::Lock::Timeout=1800 update -q >/dev/null
+    apt-get -o DPkg::Lock::Timeout=1800 install -y -q docker.io >>/tmp/vpnkit-awg.log 2>&1 \
+      || { tail -15 /tmp/vpnkit-awg.log; die "не удалось установить Docker"; }
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    sleep 3
+  fi
+  command -v docker >/dev/null || die "Docker недоступен после установки"
+  sysctl -qw net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+  # Сеть amnezia-dns-net (как создаёт приложение Amnezia)
+  if ! docker network ls --format '{{.Name}}' | grep -qx amnezia-dns-net; then
+    docker network create --driver bridge --subnet=172.29.172.0/24 \
+      --opt com.docker.network.bridge.name=amn0 amnezia-dns-net >/dev/null
+    ok "сеть amnezia-dns-net (172.29.172.0/24)"
+  fi
+
+  # Образ на базе amneziavpn/amneziawg-go (userspace — работает и без модуля ядра)
+  local build; build=$(mktemp -d)
+  cat > "$build/Dockerfile" <<'DOCKER'
+FROM amneziavpn/amneziawg-go:latest
+RUN apk add --no-cache bash curl dumb-init && apk --update upgrade --no-cache
+RUN mkdir -p /opt/amnezia && printf '#!/bin/bash\ntail -f /dev/null\n' > /opt/amnezia/start.sh && chmod a+x /opt/amnezia/start.sh
+ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
+CMD [ "" ]
+DOCKER
+  ok "собираю образ amnezia-awg2 (может занять пару минут)…"
+  docker build --pull -q -t amnezia-awg2 "$build" >>/tmp/vpnkit-awg.log 2>&1 \
+    || { tail -20 /tmp/vpnkit-awg.log; rm -rf "$build"; die "не удалось собрать образ AmneziaWG"; }
+  rm -rf "$build"
+
+  # Порт AmneziaWG (случайный, чтобы не светить стандартный)
+  local port=${AWG_PORT:-}
+  [ -n "$port" ] || port=$(( (RANDOM % 20000) + 40000 ))
+
+  docker rm -f amnezia-awg2 >/dev/null 2>&1 || true
+  docker run -d --log-driver none --restart always --privileged \
+    --cap-add=NET_ADMIN --cap-add=SYS_MODULE \
+    -p "$port:$port/udp" -v /lib/modules:/lib/modules \
+    --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+    --name amnezia-awg2 amnezia-awg2 >/dev/null || die "не удалось запустить контейнер AmneziaWG"
+  docker network connect amnezia-dns-net amnezia-awg2 >/dev/null 2>&1 || true
+
+  # Ключи и серверный awg0.conf внутри контейнера (базовая обфускация;
+  # AWG 2.0-параметры опущены — amneziawg-go возьмёт значения по умолчанию,
+  # а бот переносит обфускацию в клиентские конфиги как есть)
+  local subnet_ip=10.8.1.1 cidr=24 priv pub psk h1 h2 h3 h4 s1 s2
+  docker exec amnezia-awg2 mkdir -p /opt/amnezia/awg
+  priv=$(docker exec amnezia-awg2 awg genkey)
+  pub=$(printf '%s\n' "$priv" | docker exec -i amnezia-awg2 awg pubkey)
+  psk=$(docker exec amnezia-awg2 awg genpsk)
+  if [ -z "$priv" ] || [ -z "$pub" ] || [ -z "$psk" ]; then die "не удалось сгенерировать ключи AmneziaWG"; fi
+  printf '%s\n' "$priv" | docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/awg/wireguard_server_private_key.key'
+  printf '%s\n' "$pub"  | docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/awg/wireguard_server_public_key.key'
+  printf '%s\n' "$psk"  | docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/awg/wireguard_psk.key'
+  h1=$(( (RANDOM << 15 | RANDOM) % 2000000000 + 5 )); h2=$(( (RANDOM << 15 | RANDOM) % 2000000000 + 5 ))
+  h3=$(( (RANDOM << 15 | RANDOM) % 2000000000 + 5 )); h4=$(( (RANDOM << 15 | RANDOM) % 2000000000 + 5 ))
+  s1=$(( RANDOM % 100 + 15 )); s2=$(( RANDOM % 100 + 15 ))
+  docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/awg/awg0.conf' <<EOF
+[Interface]
+PrivateKey = $priv
+Address = $subnet_ip/$cidr
+ListenPort = $port
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = $s1
+S2 = $s2
+H1 = $h1
+H2 = $h2
+H3 = $h3
+H4 = $h4
+EOF
+  printf '[]\n' | docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/awg/clientsTable'
+
+  # Стартовый скрипт контейнера: поднять awg0 и настроить NAT (как у приложения Amnezia)
+  docker exec -i amnezia-awg2 sh -c 'cat > /opt/amnezia/start.sh' <<EOF
+#!/bin/bash
+awg-quick down /opt/amnezia/awg/awg0.conf 2>/dev/null
+[ -f /opt/amnezia/awg/awg0.conf ] && awg-quick up /opt/amnezia/awg/awg0.conf
+iptables -A INPUT -i awg0 -j ACCEPT
+iptables -A FORWARD -i awg0 -j ACCEPT
+iptables -A FORWARD -m state --state ESTABLISHED,RELATED -j ACCEPT
+iptables -t nat -A POSTROUTING -s $subnet_ip/$cidr -o eth0 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s $subnet_ip/$cidr -o eth1 -j MASQUERADE 2>/dev/null || true
+tail -f /dev/null
+EOF
+  docker exec amnezia-awg2 chmod +x /opt/amnezia/start.sh
+  docker restart amnezia-awg2 >/dev/null
+  sleep 3
+  if docker exec amnezia-awg2 awg show awg0 >/dev/null 2>&1; then
+    ok "AmneziaWG установлен: контейнер amnezia-awg2, порт $port/udp"
+  else
+    warn "контейнер создан, но интерфейс awg0 не поднялся сразу — проверьте: docker logs amnezia-awg2"
+  fi
+  AWG_PORT=$port
+}
+
+# ---------------------------------------------------------------------
 detect() {
   say "Проверка сервера"
   [ "$(id -u)" = 0 ] || die "Запустите от root (sudo -i)"
   command -v apt-get >/dev/null || die "Поддерживаются только Ubuntu/Debian"
-  command -v docker >/dev/null || die "Docker не найден. Сначала установите AmneziaWG на этот сервер через приложение Amnezia."
+  if ! command -v docker >/dev/null; then
+    [ "$NO_AWG_INSTALL" = 1 ] && die "Docker не найден. Установите AmneziaWG через приложение Amnezia или запустите без --no-install-awg."
+    install_awg
+  fi
   AWG_CONTAINER=$(docker ps --format '{{.Names}}' | grep -E '^amnezia-awg' | head -n1 || true)
-  [ -n "$AWG_CONTAINER" ] || die "Не найден работающий контейнер AmneziaWG. Установите протокол AmneziaWG через приложение Amnezia и запустите скрипт снова."
+  if [ -z "$AWG_CONTAINER" ]; then
+    [ "$NO_AWG_INSTALL" = 1 ] && die "Не найден работающий контейнер AmneziaWG. Установите его через приложение Amnezia или запустите без --no-install-awg."
+    install_awg
+    AWG_CONTAINER=$(docker ps --format '{{.Names}}' | grep -E '^amnezia-awg' | head -n1 || true)
+  fi
+  [ -n "$AWG_CONTAINER" ] || die "AmneziaWG не поднялся. Логи: docker logs amnezia-awg2"
   AWG_CONF=$(docker exec "$AWG_CONTAINER" sh -c 'ls /opt/amnezia/awg/*.conf 2>/dev/null' | head -n1 || true)
   [ -n "$AWG_CONF" ] || die "В контейнере $AWG_CONTAINER нет конфига /opt/amnezia/awg/*.conf"
   AWG_DIR=$(dirname "$AWG_CONF")
@@ -5259,6 +5377,7 @@ RU_DNS=$RU_DNS
 ADGUARD=$ADGUARD
 AUTO_REBOOT=$AUTO_REBOOT
 BOT=$BOT
+NO_AWG_INSTALL=$NO_AWG_INSTALL
 EOF
 }
 
