@@ -183,13 +183,18 @@ def account_delta(prev_raw, cur_raw):
 
 
 def roll_month(entry, month, cur_rx, cur_tx):
-    """Обновить запись трафика одного клиента. Новый месяц (или первая запись) — счёт с нуля."""
+    """Обновить запись трафика одного клиента (AmneziaWG). Новый месяц (или первая запись) — с нуля.
+    Счётчики XRay (last_xr_*) переносятся как есть — их обновляет account_xray()."""
     if not entry or entry.get("month") != month:
         return {"month": month, "rx": 0, "tx": 0, "last_rx": cur_rx, "last_tx": cur_tx}
-    return {"month": month,
-            "rx": entry["rx"] + account_delta(entry["last_rx"], cur_rx),
-            "tx": entry["tx"] + account_delta(entry["last_tx"], cur_tx),
-            "last_rx": cur_rx, "last_tx": cur_tx}
+    out = {"month": month,
+           "rx": entry["rx"] + account_delta(entry["last_rx"], cur_rx),
+           "tx": entry["tx"] + account_delta(entry["last_tx"], cur_tx),
+           "last_rx": cur_rx, "last_tx": cur_tx}
+    for k in ("last_xr_up", "last_xr_dn"):
+        if k in entry:
+            out[k] = entry[k]
+    return out
 
 
 def used_bytes(pub, traffic=None):
@@ -200,8 +205,42 @@ def used_bytes(pub, traffic=None):
     return t.get("rx", 0) + t.get("tx", 0)
 
 
+_xray_active = {}   # pub -> unix ts последней активности по XRay (для онлайна/последнего подключения)
+
+
+def account_xray(traffic, month, stats):
+    """Добавить прирост трафика XRay (per-user StatsService) в помесячный учёт traffic (на месте).
+    stats: {email: {'up','down'}}. -> (set активных pub, был_ли_изменён_traffic)."""
+    active, changed = set(), False
+    for pub in CFG.get("clients", {}):
+        if not cdata(pub).get("xray_uuid"):
+            continue
+        st = stats.get(xray_email(pub))
+        if not st:
+            continue
+        up, dn = st.get("up", 0), st.get("down", 0)
+        e = traffic.get(pub)
+        if not e or e.get("month") != month:
+            e = {"month": month, "rx": 0, "tx": 0, "last_rx": 0, "last_tx": 0}
+            traffic[pub] = e
+        if "last_xr_up" not in e:        # первая фиксация — только база, без прироста
+            e["last_xr_up"], e["last_xr_dn"] = up, dn
+            changed = True
+            continue
+        d_up = account_delta(e["last_xr_up"], up)
+        d_dn = account_delta(e["last_xr_dn"], dn)
+        if d_up or d_dn:
+            e["rx"] += d_up
+            e["tx"] += d_dn
+            active.add(pub)
+        if e["last_xr_up"] != up or e["last_xr_dn"] != dn:
+            e["last_xr_up"], e["last_xr_dn"] = up, dn
+            changed = True
+    return active, changed
+
+
 def account_traffic():
-    """Снять текущие счётчики по всем пирам и обновить помесячный учёт. -> {pub: использовано_байт}."""
+    """Снять счётчики (AmneziaWG + XRay) и обновить помесячный учёт. -> {pub: использовано_байт}."""
     dump = awg_dump()
     traffic = load_traffic()
     month = cur_month()
@@ -211,6 +250,15 @@ def account_traffic():
         if new != traffic.get(pub):
             traffic[pub] = new
             changed = True
+    if xray_installed():
+        try:
+            active, xr_changed = account_xray(traffic, month, xray_stats())
+            changed = changed or xr_changed
+            now = time.time()
+            for pub in active:
+                _xray_active[pub] = now
+        except Exception:
+            log("account_xray:", traceback.format_exc())
     if changed:
         save_traffic(traffic)
     return {pub: (t.get("rx", 0) + t.get("tx", 0)) for pub, t in traffic.items() if t.get("month") == month}
@@ -512,8 +560,9 @@ def get_clients():
             ip_sort = int(ipaddress.ip_address(ip))
         except ValueError:
             ip_sort = 0
+        hs = max(d.get("hs", 0), int(_xray_active.get(pub, 0)))   # активность по AmneziaWG или XRay
         res.append({"pub": pub, "name": ud.get("clientName") or "без имени", "ip": ip, "ip_sort": ip_sort,
-                    "created": ud.get("creationDate", ""), "hs": d.get("hs", 0), "rx": d.get("rx", 0),
+                    "created": ud.get("creationDate", ""), "hs": hs, "rx": d.get("rx", 0),
                     "tx": d.get("tx", 0), "endpoint": d.get("endpoint") or "(none)",
                     "has_conf": os.path.exists(conf_path(pub))})
     return sorted(res, key=lambda c: c["ip_sort"])
@@ -2751,9 +2800,8 @@ def view_client(pub):
                 lines.append("🧅 XRay (Happ/VLESS): ↓ %s ↑ %s" % (hb(st["down"]), hb(st["up"])))
             else:
                 lines.append("🧅 XRay (Happ/VLESS): трафика пока нет")
-            on = xray_online(pub)
-            if on:
-                lines.append("🟢 XRay онлайн: %d соедин." % on)
+            if _xray_active.get(pub) and time.time() - _xray_active[pub] < ONLINE_SEC:
+                lines.append("🟢 Активен по XRay (Happ) сейчас")
         except Exception:
             lines.append("🧅 XRay: статистика недоступна")
     kb = []

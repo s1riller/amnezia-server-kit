@@ -911,6 +911,26 @@ class MultiServerTest(unittest.TestCase):
         self.assertIn("найден", info)
 
 
+class XrayAccountTest(unittest.TestCase):
+    def setUp(self):
+        bot.CFG.setdefault("clients", {})["PX"] = {"xray_uuid": "u"}
+
+    def tearDown(self):
+        bot.CFG.get("clients", {}).pop("PX", None)
+
+    def test_delta_active_and_reset(self):
+        traffic = {}
+        m = bot.cur_month()
+        active, _ = bot.account_xray(traffic, m, {"PX": {"up": 100, "down": 200}})
+        self.assertEqual(active, set())                 # первая фиксация — только база
+        self.assertEqual((traffic["PX"]["rx"], traffic["PX"]["tx"]), (0, 0))
+        active, _ = bot.account_xray(traffic, m, {"PX": {"up": 150, "down": 500}})
+        self.assertIn("PX", active)
+        self.assertEqual((traffic["PX"]["rx"], traffic["PX"]["tx"]), (50, 300))
+        bot.account_xray(traffic, m, {"PX": {"up": 10, "down": 20}})   # сброс счётчика XRay
+        self.assertEqual((traffic["PX"]["rx"], traffic["PX"]["tx"]), (60, 320))
+
+
 class OnboardingTest(unittest.TestCase):
     def test_links_official(self):
         t = bot.onboarding_text()
