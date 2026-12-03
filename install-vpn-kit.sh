@@ -2688,6 +2688,24 @@ def xray_online(pub):
     return int(m.group(1)) if m else None
 
 
+def xray_requests(pub, tail=4000, limit=25):
+    """Недавние назначения XRay-клиента (host) из access-логов контейнера.
+    -> [(host, count)], свежие — первыми. (Аналог «Запросов» AdGuard, но для XRay.)"""
+    rc, out, err = run(["docker", "logs", "--tail", str(tail), XRAY_CONTAINER], timeout=25)
+    marker = "email: " + xray_email(pub)
+    counts = collections.OrderedDict()
+    for line in (out + err).splitlines():
+        if marker not in line:
+            continue
+        m = re.search(r"accepted\s+\S+?:(.+?):\d+\s+email:", line)
+        if not m:
+            continue
+        host = m.group(1).strip()
+        counts[host] = counts.get(host, 0) + 1
+        counts.move_to_end(host)
+    return list(counts.items())[::-1][:limit]
+
+
 def xray_restart():
     run(["docker", "restart", XRAY_CONTAINER], timeout=60)
 
@@ -3351,6 +3369,26 @@ def find_client(pub):
     return None
 
 
+def view_xray_requests(pub):
+    c = find_client(pub)
+    name = c["name"] if c else "?"
+    try:
+        items = xray_requests(pub)
+    except Exception:
+        log("xray_requests:", traceback.format_exc())
+        items = None
+    lines = ["<b>🔍 Запросы XRay</b> — %s" % e(name), "Куда ходил клиент (из логов XRay):", ""]
+    if items is None:
+        lines.append("Логи XRay недоступны.")
+    elif not items:
+        lines.append("Пока пусто — нет свежих записей в логах контейнера (клиент не ходил или логи обновились).")
+    else:
+        for host, cnt in items:
+            lines.append("• <code>%s</code> × %d" % (e(host), cnt))
+    lines.append("\n⚠️ Это соединения XRay (хосты назначения), не DNS. Видно, пока записи есть в логах XRay.")
+    return "\n".join(lines), [[btn("🔄 Обновить", "cxq:" + pub)], [btn("👤 Клиент", "c:" + pub)]]
+
+
 def view_client(pub):
     c = find_client(pub)
     if not c:
@@ -3419,6 +3457,7 @@ def view_client(pub):
     if off == "limit":
         kb.append([btn("♻️ Сбросить лимит", "clrst:" + pub)])
     if proto == "xray":
+        kb.append([btn("🔍 Запросы XRay", "cxq:" + pub)])
         kb.append([btn("🧅 XRay-ссылка + QR", "cxray:" + pub)])
         if sub_enabled():
             kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
@@ -4619,6 +4658,9 @@ def handle_callback(cq):
                             "безопасный поиск Google/Яндекс/YouTube, защита от фишинга, запрет обхода "
                             "через «Частный DNS»." if on else "Детский режим для <b>%s</b> выключен.") % e(c["name"]))
             show(view_client(pub))
+        elif data.startswith("cxq:"):
+            wait("Читаю логи XRay…")
+            show(view_xray_requests(data[4:]))
         elif data.startswith("cq:"):
             pub = data[3:]
             c = find_client(pub)

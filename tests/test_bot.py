@@ -406,6 +406,25 @@ class XrayTest(FakeAwg):
         bot.delete_client(key)                                # удаление убирает из реестра
         self.assertIsNone(bot.cdata(key).get("proto"))
 
+    def test_xray_requests_parse(self):
+        logtext = "\n".join([
+            "2026/12/04 05:20:43 from 94.25.173.84:15674 accepted tcp:www.gstatic.com:443 email: AAAA",
+            "2026/12/04 05:20:46 from 94.25.173.84:59999 accepted tcp:149.154.167.51:5222 email: AAAA",
+            "2026/12/04 05:20:47 from 94.25.173.84:2654 accepted tcp:www.google.com:443 email: AAAA",
+            "2026/12/04 05:20:48 from 94.25.173.84:111 accepted tcp:www.google.com:443 email: AAAA",
+            "2026/12/04 05:20:49 from 1.2.3.4:5 accepted tcp:other.com:443 email: BBBB"])
+        orig = bot.run
+        bot.run = lambda cmd, **k: (0, logtext, "") if "logs" in cmd else (0, "", "")
+        try:
+            items = bot.xray_requests("AAAA")
+        finally:
+            bot.run = orig
+        hosts = dict(items)
+        self.assertEqual(hosts.get("www.google.com"), 2)
+        self.assertIn("www.gstatic.com", hosts)
+        self.assertIn("149.154.167.51", hosts)
+        self.assertNotIn("other.com", hosts)      # чужой email отфильтрован
+
 
 class SubTest(FakeAwg):
     def tearDown(self):
