@@ -694,6 +694,11 @@ def set_cdata(pub, **kw):
     save_cfg()
 
 
+def client_proto(pub):
+    """Тип подключения клиента: 'xray' (самостоятельный XRay-клиент) или 'awg' (AmneziaWG-пир)."""
+    return "xray" if cdata(pub).get("proto") == "xray" else "awg"
+
+
 # ====================== помесячный учёт трафика ======================
 def cur_month():
     return time.strftime("%Y-%m")
@@ -1103,7 +1108,13 @@ def get_clients():
         res.append({"pub": pub, "name": ud.get("clientName") or "без имени", "ip": ip, "ip_sort": ip_sort,
                     "created": ud.get("creationDate", ""), "hs": hs, "rx": d.get("rx", 0),
                     "tx": d.get("tx", 0), "endpoint": d.get("endpoint") or "(none)",
-                    "has_conf": os.path.exists(conf_path(pub))})
+                    "proto": "awg", "has_conf": os.path.exists(conf_path(pub))})
+    awg_keys = {c["pub"] for c in res}
+    for key, cd in CFG.get("clients", {}).items():   # самостоятельные XRay-клиенты (без AWG-пира)
+        if cd.get("proto") == "xray" and key not in awg_keys:
+            res.append({"pub": key, "name": cd.get("name") or "без имени", "ip": "—", "ip_sort": 2 ** 32,
+                        "created": cd.get("created", ""), "hs": int(_xray_active.get(key, 0)),
+                        "rx": 0, "tx": 0, "endpoint": "(none)", "proto": "xray", "has_conf": False})
     return sorted(res, key=lambda c: c["ip_sort"])
 
 
@@ -1171,6 +1182,18 @@ def create_client(name):
         text = build_client_conf(priv, ip, iface_items, spub, psk)
         save_client_conf(pub, text)
         return {"pub": pub, "ip": ip, "conf": text}
+
+
+def create_xray_client(name):
+    """Создать самостоятельного XRay-клиента (без AmneziaWG-пира). -> ключ (uuid)."""
+    if not xray_installed():
+        raise RuntimeError("XRay не установлен (⚙️ Сервис → 🧅 XRay)")
+    uid = str(uuid.uuid4())
+    set_cdata(uid, proto="xray", name=name.strip()[:40] or "без имени", xray_uuid=uid,
+              created=time.strftime("%a %b %d %H:%M:%S %Y"))
+    xray_write_config()
+    xray_restart()
+    return uid
 
 
 def gen_keys():
@@ -1440,6 +1463,10 @@ def set_blocked(pub, on):
         bl.discard(pub)
     CFG["blocked"] = sorted(bl)
     save_cfg()
+    if client_proto(pub) == "xray":
+        xray_write_config()   # заблокированный клиент исключается из конфига XRay
+        xray_restart()
+        return
     write_blocked_file()
     if on:
         dexec("awg", "set", AWG_IF, "peer", pub, "remove")
@@ -1727,6 +1754,17 @@ def do_update(chat):
 
 
 def delete_client(pub):
+    if client_proto(pub) == "xray":
+        CFG["blocked"] = [p for p in CFG.get("blocked", []) if p != pub]
+        CFG.get("share_mute", {}).pop(pub, None)
+        CFG.get("clients", {}).pop(pub, None)
+        save_cfg()
+        tr = load_traffic()
+        if tr.pop(pub, None) is not None:
+            save_traffic(tr)
+        xray_write_config()
+        xray_restart()
+        return
     with _awg_lock:
         conf = read_file(AWG_CONF)
         blocks = split_blocks(conf)
@@ -2574,7 +2612,8 @@ def xray_build_config():
     """Собрать dict config.json: VLESS Reality + StatsService API (онлайн/трафик по клиентам)."""
     c = xray_cfg()
     clients = [{"id": cdata(pub).get("xray_uuid"), "flow": "xtls-rprx-vision", "email": xray_email(pub)}
-               for pub in CFG.get("clients", {}) if cdata(pub).get("xray_uuid")]
+               for pub in CFG.get("clients", {})
+               if cdata(pub).get("xray_uuid") and not is_blocked(pub)]   # заблокированных не впускаем
     return {
         "log": {"loglevel": "warning"},
         "stats": {},
@@ -3322,13 +3361,18 @@ def view_client(pub):
         traf = "Трафик за месяц: %s (лимит не задан)" % hb(used)
     exp = cd.get("expires")
     srok = ("Срок действия: до %s%s" % (exp, " ⚠️" if is_expired(cd) else "")) if exp else "Срок действия: бессрочно"
-    lines = ["<b>👤 %s</b>%s" % (e(c["name"]), status),
-             "IP в VPN: <code>%s</code>" % c["ip"],
-             "Создан: %s" % e(c["created"] or "—"),
-             "Последнее подключение: %s" % ago(c["hs"]),
-             "Откуда: <code>%s</code>" % e(ep.rsplit(":", 1)[0]) if ep and ep != "(none)" else "Откуда: —",
-             traf, srok,
-             "Ключ: <code>%s</code>" % e(c["pub"])]
+    proto = c.get("proto") or "awg"
+    lines = ["<b>👤 %s</b>%s" % (e(c["name"]), status)]
+    if proto == "xray":
+        lines.append("Тип: <b>🧅 XRay (VLESS Reality / Happ)</b>")
+    else:
+        lines.append("Тип: <b>📡 AmneziaWG</b>")
+        lines.append("IP в VPN: <code>%s</code>" % c["ip"])
+    lines.append("Создан: %s" % e(c["created"] or "—"))
+    lines.append("Последнее подключение: %s" % ago(c["hs"]))
+    if proto == "awg":
+        lines.append("Откуда: <code>%s</code>" % e(ep.rsplit(":", 1)[0]) if ep and ep != "(none)" else "Откуда: —")
+    lines += [traf, srok, "Ключ: <code>%s</code>" % e(c["pub"])]
     seen = cd.get("sub_seen")
     if seen:
         lines.append("🔗 Подписка: загружена %s, %s" % (e(seen.get("app", "?")), ago(seen.get("ts"))))
@@ -3336,42 +3380,46 @@ def view_client(pub):
         try:
             st = xray_stats().get(xray_email(pub))
             if st and (st["up"] or st["down"]):
-                lines.append("🧅 XRay (Happ/VLESS): ↓ %s ↑ %s" % (hb(st["down"]), hb(st["up"])))
-            else:
-                lines.append("🧅 XRay (Happ/VLESS): трафика пока нет")
+                lines.append("🧅 XRay трафик: ↓ %s ↑ %s" % (hb(st["down"]), hb(st["up"])))
             if _xray_active.get(pub) and time.time() - _xray_active[pub] < ONLINE_SEC:
-                lines.append("🟢 Активен по XRay (Happ) сейчас")
+                lines.append("🟢 Активен по XRay сейчас")
         except Exception:
-            lines.append("🧅 XRay: статистика недоступна")
+            pass
     kb = []
-    try:
-        agc = ag_client_by_ip(c["ip"])
-        q7 = dict(ag_top_clients()).get(c["ip"], 0)
-        lines += ["", "<b>🛡 AdGuard</b>: режим — %s" % ag_mode(agc),
-                  "DNS-запросов за 7 дней: %d" % q7]
-        kids = ag_is_kids(agc)
-        kb.append([btn("🔍 Запросы", "cq:" + pub),
-                   btn("👶 Выключить детский режим" if kids else "👶 Детский режим", "ckids:" + pub)])
-    except Exception as ex:
-        lines.append("\n🛡 AdGuard недоступен: %s" % e(str(ex)))
-    if not c["has_conf"]:
-        lines.append("\n<i>Конфиг этого клиента создан в приложении Amnezia — у бота его нет.</i>")
-    if c["has_conf"]:
-        kb.append([btn("📄 Конфиг + QR", "cconf:" + pub)])
+    if proto == "awg":
+        try:
+            agc = ag_client_by_ip(c["ip"])
+            q7 = dict(ag_top_clients()).get(c["ip"], 0)
+            lines += ["", "<b>🛡 AdGuard</b>: режим — %s" % ag_mode(agc),
+                      "DNS-запросов за 7 дней: %d" % q7]
+            kids = ag_is_kids(agc)
+            kb.append([btn("🔍 Запросы", "cq:" + pub),
+                       btn("👶 Выключить детский режим" if kids else "👶 Детский режим", "ckids:" + pub)])
+        except Exception as ex:
+            lines.append("\n🛡 AdGuard недоступен: %s" % e(str(ex)))
+        if not c["has_conf"]:
+            lines.append("\n<i>Конфиг этого клиента создан в приложении Amnezia — у бота его нет.</i>")
+        if c["has_conf"]:
+            kb.append([btn("📄 Конфиг + QR", "cconf:" + pub)])
     kb.append([btn("⏳ Срок", "cexp:" + pub), btn("📊 Лимит", "clim:" + pub)])
     if off == "expired":
         kb.append([btn("➕ Продлить 30 дней", "cext:" + pub)])
     if off == "limit":
         kb.append([btn("♻️ Сбросить лимит", "clrst:" + pub)])
-    if xray_installed():
-        if cd.get("xray_uuid"):
-            kb.append([btn("🧅 XRay-ссылка", "cxray:" + pub), btn("🧅 Убрать XRay", "cxroff:" + pub)])
-        else:
-            kb.append([btn("🧅 Дать XRay (запасной вход)", "cxray:" + pub)])
-    if sub_enabled() and cd.get("xray_uuid"):
-        kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
-    kb.append([btn("🔑 Новый ключ", "crk:" + pub),
-               btn("✅ Включить" if blocked else "⛔ Отключить", ("cunb:" if blocked else "cblk:") + pub)])
+    if proto == "xray":
+        kb.append([btn("🧅 XRay-ссылка + QR", "cxray:" + pub)])
+        if sub_enabled():
+            kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
+    else:
+        if xray_installed():
+            if cd.get("xray_uuid"):
+                kb.append([btn("🧅 XRay-ссылка", "cxray:" + pub), btn("🧅 Убрать XRay", "cxroff:" + pub)])
+            else:
+                kb.append([btn("🧅 Дать XRay (запасной вход)", "cxray:" + pub)])
+        if sub_enabled() and cd.get("xray_uuid"):
+            kb.append([btn("🔗 Подписка (Happ)", "csub:" + pub)])
+    toggle = btn("✅ Включить" if blocked else "⛔ Отключить", ("cunb:" if blocked else "cblk:") + pub)
+    kb.append([btn("🔑 Новый ключ", "crk:" + pub), toggle] if proto == "awg" else [toggle])
     kb.append([btn("🗑 Удалить", "cdel:" + pub)])
     kb.append([btn("⬅️ К списку", "clients"), btn("🔄", "c:" + pub)])
     return "\n".join(lines), kb
@@ -4176,21 +4224,32 @@ def do_refund(i):
 pending = {}   # chat_id -> "add_name"
 
 
-def do_add(chat, name):
+def do_add(chat, name, proto="awg"):
     name = re.sub(r"\s+", " ", name).strip()[:40]
     if not name:
         send(chat, "Имя не может быть пустым. Попробуйте ещё раз: ➕ Новый клиент")
         return
-    send(chat, "⏳ Создаю клиента «%s»…" % e(name))
+    send(chat, "⏳ Создаю клиента «%s» (%s)…" % (e(name), "XRay" if proto == "xray" else "AmneziaWG"))
     try:
-        r = create_client(name)
+        if proto == "xray":
+            pub = create_xray_client(name)
+        else:
+            r = create_client(name)
     except Exception as ex:
         log("create_client:", traceback.format_exc())
         send(chat, "❌ Не удалось создать клиента: %s" % e(str(ex)), [BACK])
         return
-    ag_sync()
-    send_client_conf(chat, name, r["ip"], r["conf"], created=True)
-    send(chat, *view_menu())
+    if proto == "xray":
+        c = find_client(pub)
+        send(chat, "✅ XRay-клиент «%s» создан." % e(name))
+        give_xray(chat, pub)
+        if sub_enabled():
+            give_sub(chat, pub)
+        send(chat, *view_client(pub))
+    else:
+        ag_sync()
+        send_client_conf(chat, name, r["ip"], r["conf"], created=True)
+        send(chat, *view_menu())
 
 
 def parse_date(s):
@@ -4576,8 +4635,17 @@ def handle_callback(cq):
             send(chat, "✅ Клиент <b>%s</b> удалён." % e(c["name"] if c else pub))
             show(view_clients(chat))
         elif data == "add":
-            pending[chat] = "add_name"
-            show(("➕ <b>Новый клиент</b>\n\nОтправьте имя (например: <i>Мама iPhone</i>).\n/cancel — отмена", [BACK]))
+            if xray_installed():
+                show(("➕ <b>Новый клиент</b>\n\nВыберите протокол для этого пользователя "
+                      "(у клиента будет только один тип):", [
+                          [btn("📡 AmneziaWG", "addawg"), btn("🧅 XRay (Happ/VLESS)", "addxray")], BACK]))
+            else:
+                pending[chat] = "add_name:awg"
+                show(("➕ <b>Новый клиент</b>\n\nОтправьте имя (например: <i>Мама iPhone</i>).\n/cancel — отмена", [BACK]))
+        elif data in ("addawg", "addxray"):
+            pending[chat] = "add_name:" + ("xray" if data == "addxray" else "awg")
+            show(("➕ <b>Новый клиент</b> (%s)\n\nОтправьте имя (например: <i>Мама iPhone</i>).\n/cancel — отмена"
+                  % ("XRay" if data == "addxray" else "AmneziaWG"), [BACK]))
         elif data == "adguard":
             show(view_adguard())
         elif data in ("agon", "agoff"):
@@ -4906,9 +4974,10 @@ def handle_message(m):
         send(chat, *view_cabinet(uid))
         return
 
-    if pending.get(chat) == "add_name" and text and not text.startswith("/"):
+    if pending.get(chat, "").startswith("add_name") and text and not text.startswith("/"):
+        proto = "xray" if pending.get(chat, "").endswith(":xray") else "awg"
         pending.pop(chat, None)
-        do_add(chat, text)
+        do_add(chat, text, proto)
         return
 
     pend = pending.get(chat, "")
@@ -5038,9 +5107,9 @@ def handle_message(m):
             send(chat, *view_clients(chat))
         elif cmd == "/add":
             if arg:
-                do_add(chat, arg)
+                do_add(chat, arg)   # /add Имя — всегда AmneziaWG; XRay создаётся кнопкой
             else:
-                pending[chat] = "add_name"
+                pending[chat] = "add_name:awg"
                 send(chat, "Отправьте имя нового клиента. /cancel — отмена")
         elif cmd == "/cancel":
             pending.pop(chat, None)

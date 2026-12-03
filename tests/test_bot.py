@@ -389,6 +389,23 @@ class XrayTest(FakeAwg):
             bot.run = orig
         self.assertEqual(st["AAAA"], {"up": 100, "down": 250})
 
+    def test_xray_only_client_lifecycle(self):
+        bot.CFG["xray"] = {"privkey": "PK", "pubkey": "PB", "sid": "sid", "port": 443}
+        self.patch("xray_write_config", lambda: None)
+        self.patch("xray_restart", lambda: None)
+        key = bot.create_xray_client("Лера")
+        self.assertEqual(bot.client_proto(key), "xray")
+        self.assertEqual(bot.cdata(key)["xray_uuid"], key)
+        cl = next((c for c in bot.get_clients() if c["pub"] == key), None)
+        self.assertIsNotNone(cl)
+        self.assertEqual(cl["proto"], "xray")
+        bot.CFG.setdefault("blocked", []).append(key)        # блок исключает из конфига XRay
+        emails = [x["email"] for x in bot.xray_build_config()["inbounds"][0]["settings"]["clients"]]
+        self.assertNotIn(key, emails)
+        bot.CFG["blocked"].remove(key)
+        bot.delete_client(key)                                # удаление убирает из реестра
+        self.assertIsNone(bot.cdata(key).get("proto"))
+
 
 class SubTest(FakeAwg):
     def tearDown(self):
